@@ -197,7 +197,19 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 ram_slot_off_[(size_t) l] = total_slots;
                 total_slots += (size_t) (ram_cover_[(size_t) l] + 1);
             }
+            pool_layers_ = (s_.ram_tail_vram_only && n_layers_ > 1) ? (n_layers_ - 1) : n_layers_;
+            bool same_blob = pool_layers_ > 1;
+            const uint64_t b0 = pool_layers_ > 0 ? s_.layers[0].blob_bytes : 0;
+            for (int l = 1; l < pool_layers_ && same_blob; ++l) same_blob = s_.layers[(size_t) l].blob_bytes == b0;
+            direct_global_pool_ = (homes_.main == 0 && homes_.peer == 0 && same_blob && b0 > 0);
+            pool_slots_ = direct_global_pool_
+                              ? (pool_layers_ < n_layers_ ? ram_slot_off_[(size_t) pool_layers_] : total_slots)
+                              : 0;
             ram_owner_.assign(total_slots, -1);
+            ram_owner_layer_.assign(total_slots, -1);
+            ram_slot_stamp_.assign(total_slots, 0);
+            ram_layer_count_.assign((size_t) n_layers_, 0);
+            ram_layer_min_.assign((size_t) n_layers_, 0);
             ram_slot_busy_.assign(total_slots, 0);
             ram_dma_ref_.assign((size_t) n_layers_ * (size_t) n_expert_, 0);
             direct_stamp_.assign((size_t) n_layers_ * (size_t) n_expert_, 0);
@@ -210,9 +222,17 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             for (int l = 0; l < n_layers_; ++l) {
                 const size_t sbase = ram_slot_off_[(size_t) l];
                 const int32_t lim = ram_cover_[(size_t) l];
+                ram_layer_min_[(size_t) l] = std::min<int32_t>(lim, 48);
                 for (int e = 0; e < n_expert_; ++e) {
-                    const int32_t s = ram_idx_[(size_t) l * n_expert_ + e];
-                    if (s >= 0 && s <= lim) ram_owner_[sbase + (size_t) s] = e;
+                    const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
+                    const int32_t s = ram_idx_[idx];
+                    if (s >= 0 && s <= lim) {
+                        const size_t g = sbase + (size_t) s;
+                        ram_owner_[g] = e;
+                        ram_owner_layer_[g] = (int16_t) l;
+                        ++ram_layer_count_[(size_t) l];
+                        if (direct_global_pool_ && l < pool_layers_) ram_idx_[idx] = (int32_t) g;
+                    }
                 }
                 if (homes_.main == 0 && homes_.peer == 0) {
                     // Copies-only single-card mode never swaps homes out to spare_; expose the extra slot as live DDR5 cache.
@@ -226,7 +246,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 if (l > 0) dist.push_back(' ');
                 dist += std::to_string(ram_cover_[(size_t) l]);
             }
-            basalt::log::info(s_.area.c_str(), "RAM expert tier slots by layer: %s", dist.c_str());
+            basalt::log::info(s_.area.c_str(), "RAM expert tier slots by layer%s: %s",
+                              direct_global_pool_ ? " (initial, global shared pool)" : "", dist.c_str());
         }
     }
     ram_t0_ = std::chrono::steady_clock::now();
@@ -253,6 +274,16 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             return false;
         }
         ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
+    }
+    if (direct_global_pool_) {
+        ram_slot_ptr_.assign(ram_owner_.size(), nullptr);
+        for (int l = 0; l < n_layers_; ++l) {
+            const size_t sbase = ram_slot_off_[(size_t) l];
+            const int32_t lim = ram_cover_[(size_t) l];
+            const uint64_t stride = s_.layers[(size_t) l].blob_bytes;
+            for (int32_t s = 0; s <= lim; ++s)
+                ram_slot_ptr_[sbase + (size_t) s] = ram_[(size_t) l] + (size_t) s * (size_t) stride;
+        }
     }
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
@@ -304,8 +335,14 @@ bool ExpertTier::attach(std::string& err) {
             for (int r = 0; r < n_expert_; ++r) {
                 const int e = ranked(l, r);
                 const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
-                if (ram_idx_[idx] >= 0)
-                    direct_stamp_[idx] = res_[idx] >= 0 ? 0ull : (uint64_t) (n_expert_ - r);
+                if (ram_idx_[idx] >= 0) {
+                    const uint64_t st = res_[idx] >= 0 ? 0ull : (uint64_t) (n_expert_ - r);
+                    direct_stamp_[idx] = st;
+                    const size_t g = (direct_global_pool_ && l < pool_layers_)
+                                         ? (size_t) ram_idx_[idx]
+                                         : ram_slot_off_[(size_t) l] + (size_t) ram_idx_[idx];
+                    if (g < ram_slot_stamp_.size()) ram_slot_stamp_[g] = st;
+                }
             }
         }
     }

@@ -833,6 +833,14 @@ void ExpertTier::report(const char* tag) const {
             }
             basalt::log::info(s_.area.c_str(), "TIER %s: SSD reads by layer: %s", tag, ls.c_str());
         }
+        if (direct_global_pool_ && !ram_layer_count_.empty()) {
+            std::string dist;
+            for (size_t l = 0; l < ram_layer_count_.size(); ++l) {
+                if (l > 0) dist.push_back(' ');
+                dist += std::to_string(ram_layer_count_[l]);
+            }
+            basalt::log::info(s_.area.c_str(), "TIER %s: global DDR5 pool live slots by layer: %s", tag, dist.c_str());
+        }
     }
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)

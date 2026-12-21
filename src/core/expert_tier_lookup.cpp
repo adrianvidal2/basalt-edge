@@ -27,14 +27,21 @@ void ExpertTier::note_direct_ram_hit(int layer, int e) {
     if (!direct_ram_cache_ || layer < 0 || layer >= n_layers_ || e < 0 || e >= n_expert_) return;
     std::lock_guard<std::mutex> lk(ram_mu_);
     const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) e;
-    direct_stamp_[idx] = ++direct_tick_;
+    const uint64_t t = ++direct_tick_;
+    direct_stamp_[idx] = t;
+    const int32_t r = ram_idx_[idx];
+    if (r >= 0) {
+        const size_t g = (direct_global_pool_ && layer < pool_layers_) ? (size_t) r : ram_slot_off_[(size_t) layer] + (size_t) r;
+        if (g < ram_slot_stamp_.size()) ram_slot_stamp_[g] = t;
+    }
     ++direct_ram_hits_;
 }
 
 uint8_t* ExpertTier::direct_ram_reserve(int layer, int e, const int32_t* protect, int n_protect, int32_t& slot_out,
-                                        int32_t& evicted_out) {
+                                        int32_t& evicted_out, int32_t& evicted_layer_out) {
     slot_out = -1;
     evicted_out = -1;
+    evicted_layer_out = -1;
     if (!direct_ram_cache_ || layer < 0 || layer >= n_layers_ || e < 0 || e >= n_expert_ || cover_ <= 0) return nullptr;
     std::lock_guard<std::mutex> lk(ram_mu_);
     const uint64_t t = ++direct_tick_;
@@ -44,6 +51,55 @@ uint8_t* ExpertTier::direct_ram_reserve(int layer, int e, const int32_t* protect
     ++direct_ssd_reads_;
     if ((size_t) layer < direct_ssd_layer_.size()) ++direct_ssd_layer_[(size_t) layer];
     if (ram_idx_[idx] >= 0) return nullptr;
+
+    if (direct_global_pool_ && layer < pool_layers_) {
+        int32_t best_s = -1, best_v = -1, best_vl = -1;
+        uint64_t best_stamp = ~0ull;
+        for (size_t g = 0; g < pool_slots_; ++g) {
+            if (ram_slot_busy_[g]) continue;
+            const int32_t v = ram_owner_[g];
+            if (v < 0) {
+                best_s = (int32_t) g;
+                best_v = -1;
+                best_vl = -1;
+                break;
+            }
+            const uint64_t vs = ram_slot_stamp_[g];
+            if (best_s >= 0 && vs >= best_stamp) continue;
+            const int32_t vl = ram_owner_layer_[g];
+            if (vl < 0 || vl >= pool_layers_) continue;
+            if (vl != layer && vs > 0 && ram_layer_count_[(size_t) vl] <= ram_layer_min_[(size_t) vl]) continue;
+            if (vl == layer) {
+                bool prot = false;
+                for (int p = 0; p < n_protect; ++p) {
+                    if (protect[p] == v) {
+                        prot = true;
+                        break;
+                    }
+                }
+                if (prot) continue;
+            }
+            if (ram_dma_ref_[(size_t) vl * (size_t) n_expert_ + (size_t) v] > 0) continue;
+            best_s = (int32_t) g;
+            best_v = v;
+            best_vl = vl;
+            best_stamp = vs;
+            if (vs == 0) break;   // VRAM duplicate: reclaim immediately in O(1)
+        }
+        if (best_s < 0) return nullptr;
+        if (best_v >= 0 && best_vl >= 0) {
+            ram_idx_[(size_t) best_vl * (size_t) n_expert_ + (size_t) best_v] = -1;
+            if (ram_layer_count_[(size_t) best_vl] > 0) --ram_layer_count_[(size_t) best_vl];
+            evicted_out = best_v;
+            evicted_layer_out = best_vl;
+        }
+        ram_owner_[(size_t) best_s] = -1;
+        ram_owner_layer_[(size_t) best_s] = -1;
+        ram_slot_stamp_[(size_t) best_s] = 0;
+        ram_slot_busy_[(size_t) best_s] = 1;
+        slot_out = best_s;
+        return ram_slot_ptr_[(size_t) best_s];
+    }
 
     const int32_t lim = ram_cover_[(size_t) layer];
     const size_t sbase = ram_slot_off_[(size_t) layer];
@@ -70,27 +126,51 @@ uint8_t* ExpertTier::direct_ram_reserve(int layer, int e, const int32_t* protect
             best_s = s;
             best_v = v;
             best_stamp = vs;
+            if (vs == 0) break;
         }
     }
     if (best_s < 0) return nullptr;
     if (best_v >= 0) {
         ram_idx_[base + (size_t) best_v] = -1;
+        if (ram_layer_count_[(size_t) layer] > 0) --ram_layer_count_[(size_t) layer];
         evicted_out = best_v;
+        evicted_layer_out = layer;
     }
     ram_owner_[sbase + (size_t) best_s] = -1;
+    ram_owner_layer_[sbase + (size_t) best_s] = -1;
+    ram_slot_stamp_[sbase + (size_t) best_s] = 0;
     ram_slot_busy_[sbase + (size_t) best_s] = 1;
     slot_out = best_s;
     return ram_[(size_t) layer] + (size_t) best_s * s_.layers[(size_t) layer].blob_bytes;
 }
 
 void ExpertTier::direct_ram_commit(int layer, int e, int32_t slot, bool ok) {
-    if (!direct_ram_cache_ || layer < 0 || layer >= n_layers_ || slot < 0 || slot > ram_cover_[(size_t) layer]) return;
+    if (!direct_ram_cache_ || layer < 0 || layer >= n_layers_ || slot < 0) return;
     std::lock_guard<std::mutex> lk(ram_mu_);
+    if (direct_global_pool_ && layer < pool_layers_) {
+        if ((size_t) slot >= pool_slots_) return;
+        ram_slot_busy_[(size_t) slot] = 0;
+        if (ok && e >= 0 && e < n_expert_) {
+            const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) e;
+            ram_idx_[idx] = slot;
+            ram_owner_[(size_t) slot] = e;
+            ram_owner_layer_[(size_t) slot] = (int16_t) layer;
+            ram_slot_stamp_[(size_t) slot] = direct_stamp_[idx];
+            ++ram_layer_count_[(size_t) layer];
+            ++direct_admits_;
+        }
+        return;
+    }
+    if (slot > ram_cover_[(size_t) layer]) return;
     const size_t sidx = ram_slot_off_[(size_t) layer] + (size_t) slot;
     ram_slot_busy_[sidx] = 0;
     if (ok && e >= 0 && e < n_expert_) {
-        ram_idx_[(size_t) layer * (size_t) n_expert_ + (size_t) e] = slot;
+        const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) e;
+        ram_idx_[idx] = slot;
         ram_owner_[sidx] = e;
+        ram_owner_layer_[sidx] = (int16_t) layer;
+        ram_slot_stamp_[sidx] = direct_stamp_[idx];
+        ++ram_layer_count_[(size_t) layer];
         ++direct_admits_;
     }
 }
@@ -109,9 +189,16 @@ void ExpertTier::apply(const Pending& p) {
     if (direct_ram_cache_) {
         std::lock_guard<std::mutex> lk(ram_mu_);
         if (in < ram_dma_ref_.size() && ram_dma_ref_[in] > 0) --ram_dma_ref_[in];
-        if (p.out < 0 && p.layer == n_layers_ - 1 && s_.ram_tail_vram_only) {
-            // Copies-only tail (MTP) expert is now resident in VRAM: mark its DDR5 duplicate reclaimable first.
+        if (p.out < 0 && homes_.main == 0) {
+            // Copies-only expert is now resident in VRAM: mark its DDR5 duplicate reclaimable first to keep L1/L2 exclusive.
             direct_stamp_[in] = 0;
+            const int32_t r = ram_idx_[in];
+            if (r >= 0) {
+                const size_t g = (direct_global_pool_ && p.layer < pool_layers_)
+                                     ? (size_t) r
+                                     : ram_slot_off_[(size_t) p.layer] + (size_t) r;
+                if (g < ram_slot_stamp_.size()) ram_slot_stamp_[g] = 0;
+            }
         }
         if (p.out >= 0) {   // the home that left takes the swap spare; the promoted expert's slot becomes the new spare
             const size_t out_idx = (size_t) p.layer * (size_t) n_expert_ + (size_t) p.out;
@@ -637,7 +724,15 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
         if (ram_idx_[idx] < 0) return -1;   // evicted from adaptive RAM before DMA claimed it
         src = ram_ptr(layer, e);
         ++ram_dma_ref_[idx];
-        if (o >= 0 && ram_idx_[base + (size_t) o] >= 0) direct_stamp_[base + (size_t) o] = ++direct_tick_;
+        if (o >= 0 && ram_idx_[base + (size_t) o] >= 0) {
+            const uint64_t t = ++direct_tick_;
+            direct_stamp_[base + (size_t) o] = t;
+            const int32_t or_slot = ram_idx_[base + (size_t) o];
+            const size_t og = (direct_global_pool_ && layer < pool_layers_)
+                                  ? (size_t) or_slot
+                                  : ram_slot_off_[(size_t) layer] + (size_t) or_slot;
+            if (og < ram_slot_stamp_.size()) ram_slot_stamp_[og] = t;
+        }
     }
     if (o >= 0) res_[(size_t) layer * n_expert_ + o] = -1;
     owner_[(size_t) slot] = e;

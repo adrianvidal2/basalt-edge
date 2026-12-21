@@ -217,10 +217,11 @@ struct TierExperts::Impl {
             for (size_t i = b0; i < b1; ++i) {
                 const int e = cold_ids[i];
                 const size_t kslot = i - b0;
-                int32_t rslot = -1, evicted = -1;
-                uint8_t* dst = adapt_ram ? tier->direct_ram_reserve(layer, e, ids_m, n, rslot, evicted) : nullptr;
+                int32_t rslot = -1, evicted = -1, evicted_layer = -1;
+                uint8_t* dst = adapt_ram ? tier->direct_ram_reserve(layer, e, ids_m, n, rslot, evicted, evicted_layer) : nullptr;
                 if (dst) {
-                    if (evicted >= 0) blob[base + (size_t) evicted] = nullptr;
+                    if (evicted >= 0 && evicted_layer >= 0)
+                        blob[(size_t) evicted_layer * (size_t) n_expert + (size_t) evicted] = nullptr;
                 } else {
                     dst = dst_base + kslot * (size_t) direct_stride;
                 }
@@ -486,10 +487,11 @@ struct TierExperts::Impl {
                 if (lk.dev[i] || lk.host[i] || lk.dropped[i] || !lk.again[i]) continue;
                 const int e = lk.experts[i];
                 if (!tier->would_promote(mtp, e)) continue;
-                int32_t rslot = -1, evicted = -1;
-                uint8_t* dst = tier->direct_ram_reserve(mtp, e, uniq.data(), nu, rslot, evicted);
+                int32_t rslot = -1, evicted = -1, evicted_layer = -1;
+                uint8_t* dst = tier->direct_ram_reserve(mtp, e, uniq.data(), nu, rslot, evicted, evicted_layer);
                 if (!dst) break;
-                if (evicted >= 0) blob[base + (size_t) evicted] = nullptr;
+                if (evicted >= 0 && evicted_layer >= 0)
+                    blob[(size_t) evicted_layer * (size_t) n_expert + (size_t) evicted] = nullptr;
                 mtp_fetch_ids.push_back(e);
                 mtp_fetch_slots.push_back({rslot, dst});
                 mtp_blobs.push_back({tier->blob_file_offset(mtp, e), tier->blob_bytes(mtp, e), dst});

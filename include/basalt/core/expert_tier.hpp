@@ -383,8 +383,9 @@ public:
     /// Record a DDR5 hit from the doorbell thread so adaptive RAM eviction tracks live recency/frequency.
     void note_direct_ram_hit(int layer, int e);
     /// Reserve a 4096-aligned CUDA-pinned RAM slot for cold file expert `e` before its O_DIRECT read.
-    /// Returns destination pointer (and sets slot_out, evicted_out) if admitted, else nullptr (use caller scratch).
-    uint8_t* direct_ram_reserve(int layer, int e, const int32_t* protect, int n_protect, int32_t& slot_out, int32_t& evicted_out);
+    /// Returns destination pointer (and sets slot_out, evicted_out, evicted_layer_out) if admitted, else nullptr.
+    uint8_t* direct_ram_reserve(int layer, int e, const int32_t* protect, int n_protect, int32_t& slot_out,
+                                int32_t& evicted_out, int32_t& evicted_layer_out);
     /// Commit (or release on failure) a reserved RAM slot once its O_DIRECT read finishes.
     void direct_ram_commit(int layer, int e, int32_t slot, bool ok);
     int64_t direct_ram_admits() const { return direct_admits_; }
@@ -706,8 +707,16 @@ private:
     std::vector<size_t> ram_slot_off_;      ///< [layer] starting index in ram_owner_ / ram_slot_busy_
     mutable std::mutex ram_mu_;             ///< guards dynamic direct_ram_cache_ slot ownership and DMA refs
     bool direct_ram_cache_ = false;         ///< true when O_DIRECT spills admit directly into uniform pinned RAM slots
-    std::vector<int32_t> ram_owner_;        ///< [ram_slot_off_[l] + slot] expert holding this RAM slot, or -1
-    std::vector<uint8_t> ram_slot_busy_;    ///< [ram_slot_off_[l] + slot] 1 while O_DIRECT or swap spare reserves it
+    bool direct_global_pool_ = false;       ///< true when layers [0, pool_layers_) share one global DDR5 LRU pool
+    int pool_layers_ = 0;                   ///< number of layers participating in the shared DDR5 pool
+    size_t pool_slots_ = 0;                 ///< total DDR5 slots in [0, pool_slots_) shared by [0, pool_layers_)
+    std::vector<uint8_t*> ram_slot_ptr_;    ///< [total_slots] direct pointer to each CUDA-pinned 4096B-aligned slot
+    std::vector<int32_t> ram_owner_;        ///< [slot] expert holding this RAM slot, or -1
+    std::vector<int16_t> ram_owner_layer_;  ///< [slot] layer holding this RAM slot, or -1
+    std::vector<uint64_t> ram_slot_stamp_;  ///< [slot] contiguous L1-friendly recency stamp (0 = VRAM dup or free)
+    std::vector<int32_t> ram_layer_count_;  ///< [layer] live DDR5 slot count held by this layer
+    std::vector<int32_t> ram_layer_min_;    ///< [layer] protected minimum DDR5 slots for this layer
+    std::vector<uint8_t> ram_slot_busy_;    ///< [slot] 1 while O_DIRECT or swap spare reserves it
     std::vector<uint16_t> ram_dma_ref_;     ///< [layer * n_expert + e] active H2D DMA transfers reading this RAM expert
     std::vector<uint64_t> direct_stamp_;    ///< [layer * n_expert + e] doorbell-side recency stamp for RAM LRU
     std::vector<uint16_t> direct_hits_;     ///< [layer * n_expert + e] decayed frequency counter for RAM 2Q/LFU filter

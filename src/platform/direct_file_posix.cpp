@@ -100,7 +100,16 @@ struct DirectFile::Impl {
             evfd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
             if (evfd < 0) return false;
             struct io_uring_params p{};
+#if defined(IORING_SETUP_COOP_TASKRUN)
+            p.flags = IORING_SETUP_COOP_TASKRUN;
             ring_fd = (int) ::syscall(__NR_io_uring_setup, entries, &p);
+            if (ring_fd < 0 && errno == EINVAL) {
+                std::memset(&p, 0, sizeof p);
+                ring_fd = (int) ::syscall(__NR_io_uring_setup, entries, &p);
+            }
+#else
+            ring_fd = (int) ::syscall(__NR_io_uring_setup, entries, &p);
+#endif
             if (ring_fd < 0 || p.sq_entries < 4 || p.cq_entries < p.sq_entries) {
                 cleanup_resources();
                 return false;

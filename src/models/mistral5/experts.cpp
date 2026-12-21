@@ -98,6 +98,10 @@ struct TierExperts::Impl {
     std::vector<core::FileReads::Blob> cold_blobs;
     std::vector<int32_t> cold_ram_slot[2];
     std::vector<uint8_t*> cold_dst[2];
+    std::vector<int> cold_ready;
+    std::vector<uint8_t> cold_committed;
+    std::vector<uint8_t> cold_in_batch;
+    uint64_t cold_stream_layers = 0, cold_stream_waves = 0;
     kernels::NativeExpertLayout layout{};   // the card's experts' kernels, which a second card runs too (same bits)
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
     std::thread server;
@@ -139,6 +143,12 @@ struct TierExperts::Impl {
             mtp_direct_reads.wait(rerr);
         }
         if (direct_arena) platform::free_aligned(direct_arena);
+        if (cold_stream_layers > 0) {
+            basalt::log::info("basalt mistral5",
+                              "O_DIRECT CQE streaming: %llu cold layers overlapped across %llu CPU waves (%.2f waves/layer)",
+                              (unsigned long long) cold_stream_layers, (unsigned long long) cold_stream_waves,
+                              (double) cold_stream_waves / (double) cold_stream_layers);
+        }
         if (mtp_lookups > 0) {
             basalt::log::info("basalt mistral5",
                               "MTP layer %d adaptive cache: %llu lookups, %.1f%% VRAM hit (%llu hits), %llu SSD reads, %llu promoted",
@@ -240,50 +250,110 @@ struct TierExperts::Impl {
             tier->pool()->finish_split_multi_native();
         }
         if (!cold_ids.empty()) {
-            for (size_t b0 = 0, ci = 0; b0 < cold_ids.size(); b0 += (size_t) direct_slots, ++ci) {
-                const int buf = (int) (ci & 1);
-                const size_t b1 = std::min(cold_ids.size(), b0 + (size_t) direct_slots);
+            if (cold_ids.size() <= (size_t) direct_slots) {
+                // Single-batch decode fast path: stream per-blob completions from FileReads so CPU workers
+                // immediately compute each landed expert while remaining cold experts continue reading from NVMe.
+                const size_t n_cold = cold_ids.size();
+                cold_committed.assign(n_cold, 0);
+                cold_in_batch.assign(n_cold, 0);
                 std::string rerr;
-                if (!direct_reads.wait(rerr)) {
+                uint64_t waves = 0;
+                for (;;) {
+                    const int nr = direct_reads.wait_ready(cold_ready, rerr);
+                    if (nr < 0) {
+                        for (size_t i = 0; i < n_cold; ++i) {
+                            if (!cold_committed[i] && cold_ram_slot[0][i] >= 0)
+                                tier->direct_ram_commit(layer, cold_ids[i], cold_ram_slot[0][i], false);
+                        }
+                        for (int e : cold_ids) cold_slot[(size_t) e] = -1;
+                        fail(rerr);
+                        return;
+                    }
+                    if (nr == 0) break;
+                    for (int kslot : cold_ready) {
+                        if (kslot < 0 || (size_t) kslot >= n_cold) continue;
+                        cold_in_batch[(size_t) kslot] = 1;
+                        const int32_t rs = cold_ram_slot[0][(size_t) kslot];
+                        if (rs >= 0 && !cold_committed[(size_t) kslot]) {
+                            tier->direct_ram_commit(layer, cold_ids[(size_t) kslot], rs, true);
+                            blob[base + (size_t) cold_ids[(size_t) kslot]] = cold_dst[0][(size_t) kslot];
+                            cold_committed[(size_t) kslot] = 1;
+                        }
+                    }
+                    std::fill(job_of.begin(), job_of.end(), -1);
+                    int cnj = 0;
+                    for (const ColdPair& cp : cold_pairs) {
+                        const int idx = cold_slot[(size_t) cp.e];
+                        if (idx < 0 || (size_t) idx >= n_cold || !cold_in_batch[(size_t) idx]) continue;
+                        int& j = job_of[(size_t) cp.e];
+                        if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
+                            j = cnj++;
+                            jobs[(size_t) j] = cpu::ExpertJobMulti{};
+                            jobs[(size_t) j].blob = cold_dst[0][(size_t) idx];
+                            if (!expert_fmt.empty()) jobs[(size_t) j].fmt = &expert_fmt[base + cp.e];
+                        }
+                        cpu::ExpertJobMulti& job = jobs[(size_t) j];
+                        job.nact[job.nt] = acts + (size_t) cp.r * cpu::kNativeActBytes;
+                        job.out[job.nt++] = out_m + (size_t) cp.p * width;
+                    }
+                    for (int kslot : cold_ready)
+                        if (kslot >= 0 && (size_t) kslot < n_cold) cold_in_batch[(size_t) kslot] = 0;
+                    if (cnj > 0) {
+                        tier->pool()->start_split_multi_native(f, jobs.data(), cnj);
+                        tier->pool()->finish_split_multi_native();
+                        ++waves;
+                    }
+                }
+                if (waves > 0) {
+                    ++cold_stream_layers;
+                    cold_stream_waves += waves;
+                }
+            } else {
+                for (size_t b0 = 0, ci = 0; b0 < cold_ids.size(); b0 += (size_t) direct_slots, ++ci) {
+                    const int buf = (int) (ci & 1);
+                    const size_t b1 = std::min(cold_ids.size(), b0 + (size_t) direct_slots);
+                    std::string rerr;
+                    if (!direct_reads.wait(rerr)) {
+                        for (size_t i = b0; i < b1; ++i) {
+                            const int32_t rs = cold_ram_slot[buf][i - b0];
+                            if (rs >= 0) tier->direct_ram_commit(layer, cold_ids[i], rs, false);
+                        }
+                        for (int e : cold_ids) cold_slot[(size_t) e] = -1;
+                        fail(rerr);
+                        return;
+                    }
                     for (size_t i = b0; i < b1; ++i) {
-                        const int32_t rs = cold_ram_slot[buf][i - b0];
-                        if (rs >= 0) tier->direct_ram_commit(layer, cold_ids[i], rs, false);
+                        const size_t kslot = i - b0;
+                        const int32_t rs = cold_ram_slot[buf][kslot];
+                        if (rs >= 0) {
+                            tier->direct_ram_commit(layer, cold_ids[i], rs, true);
+                            blob[base + (size_t) cold_ids[i]] = cold_dst[buf][kslot];
+                        }
                     }
-                    for (int e : cold_ids) cold_slot[(size_t) e] = -1;
-                    fail(rerr);
-                    return;
-                }
-                for (size_t i = b0; i < b1; ++i) {
-                    const size_t kslot = i - b0;
-                    const int32_t rs = cold_ram_slot[buf][kslot];
-                    if (rs >= 0) {
-                        tier->direct_ram_commit(layer, cold_ids[i], rs, true);
-                        blob[base + (size_t) cold_ids[i]] = cold_dst[buf][kslot];
+                    if (b1 < cold_ids.size()) {
+                        const size_t nb1 = std::min(cold_ids.size(), b1 + (size_t) direct_slots);
+                        start_cold_batch(b1, nb1, 1 - buf);
                     }
-                }
-                if (b1 < cold_ids.size()) {
-                    const size_t nb1 = std::min(cold_ids.size(), b1 + (size_t) direct_slots);
-                    start_cold_batch(b1, nb1, 1 - buf);
-                }
-                std::fill(job_of.begin(), job_of.end(), -1);
-                int cnj = 0;
-                for (const ColdPair& cp : cold_pairs) {
-                    const int idx = cold_slot[(size_t) cp.e];
-                    if (idx < (int) b0 || idx >= (int) b1) continue;
-                    int& j = job_of[(size_t) cp.e];
-                    if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
-                        j = cnj++;
-                        jobs[(size_t) j] = cpu::ExpertJobMulti{};
-                        jobs[(size_t) j].blob = cold_dst[buf][(size_t) (idx - (int) b0)];
-                        if (!expert_fmt.empty()) jobs[(size_t) j].fmt = &expert_fmt[base + cp.e];
+                    std::fill(job_of.begin(), job_of.end(), -1);
+                    int cnj = 0;
+                    for (const ColdPair& cp : cold_pairs) {
+                        const int idx = cold_slot[(size_t) cp.e];
+                        if (idx < (int) b0 || idx >= (int) b1) continue;
+                        int& j = job_of[(size_t) cp.e];
+                        if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
+                            j = cnj++;
+                            jobs[(size_t) j] = cpu::ExpertJobMulti{};
+                            jobs[(size_t) j].blob = cold_dst[buf][(size_t) (idx - (int) b0)];
+                            if (!expert_fmt.empty()) jobs[(size_t) j].fmt = &expert_fmt[base + cp.e];
+                        }
+                        cpu::ExpertJobMulti& job = jobs[(size_t) j];
+                        job.nact[job.nt] = acts + (size_t) cp.r * cpu::kNativeActBytes;
+                        job.out[job.nt++] = out_m + (size_t) cp.p * width;
                     }
-                    cpu::ExpertJobMulti& job = jobs[(size_t) j];
-                    job.nact[job.nt] = acts + (size_t) cp.r * cpu::kNativeActBytes;
-                    job.out[job.nt++] = out_m + (size_t) cp.p * width;
-                }
-                if (cnj > 0) {
-                    tier->pool()->start_split_multi_native(f, jobs.data(), cnj);
-                    tier->pool()->finish_split_multi_native();
+                    if (cnj > 0) {
+                        tier->pool()->start_split_multi_native(f, jobs.data(), cnj);
+                        tier->pool()->finish_split_multi_native();
+                    }
                 }
             }
             for (int e : cold_ids) cold_slot[(size_t) e] = -1;
@@ -652,6 +722,9 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         p.cold_ram_slot[1].assign((size_t) p.direct_slots, -1);
         p.cold_dst[0].assign((size_t) p.direct_slots, nullptr);
         p.cold_dst[1].assign((size_t) p.direct_slots, nullptr);
+        p.cold_ready.reserve((size_t) p.direct_slots);
+        p.cold_committed.reserve((size_t) p.direct_slots);
+        p.cold_in_batch.reserve((size_t) p.direct_slots);
         if (p.mtp_adapt) {
             if (!p.mtp_direct_reads.open(m.flags().paths.front(), m.fd(), err, /*mapped_elsewhere=*/false)) {
                 if (err.empty()) err = "mistral5: cannot set up O_DIRECT MTP expert reads";

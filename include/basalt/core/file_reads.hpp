@@ -46,6 +46,10 @@ public:
     bool busy() const { return started_; }
     /// The batch has landed; false (with `err`) when a blob could not be read.
     bool wait(std::string& err);
+    /// Streaming completion: waits until at least one newly completed blob lands (writing its 0-based indices into `out`)
+    /// or the batch finishes. Returns > 0 (count of newly ready blobs in `out`), 0 when all blobs finished cleanly,
+    /// or -1 on error (with `err` populated; all in-flight I/O is drained before returning -1).
+    int wait_ready(std::vector<int>& out, std::string& err);
 
 private:
     struct Piece {
@@ -54,9 +58,11 @@ private:
         uint32_t skip = 0;        ///< bytes of the read before the wanted ones
         uint32_t copy = 0;        ///< wanted bytes
         uint8_t* dst = nullptr;
+        uint32_t blob_idx = 0;    ///< 0-based index into batch_
         bool direct = false;      ///< lands in dst without a staging copy (offset, length and dst are 4096-aligned)
     };
     void run();
+    void notify_blob(int blob_idx);
     bool read_direct(const std::vector<Blob>& blobs);
     bool read_buffered(const std::vector<Blob>& blobs);
 
@@ -64,10 +70,14 @@ private:
     int fd_ = -1;
     uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each
     std::vector<Piece> pieces_;
+    std::vector<uint32_t> blob_left_;
+    std::vector<uint8_t> blob_ok_;
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;
     std::vector<Blob> batch_;
+    std::vector<int> ready_blobs_;
+    size_t ready_pos_ = 0;
     bool ready_ = false, done_ = false, ok_ = true, quit_ = false;
     bool started_ = false;        ///< caller side: a batch is out
 };

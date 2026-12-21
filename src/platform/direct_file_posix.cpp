@@ -68,6 +68,7 @@ struct DirectFile::Impl {
         };
 
         bool active = false;
+        bool fixed_file = false;
         int ring_fd = -1;
         int evfd = -1;
         void* sq_ptr = MAP_FAILED;
@@ -94,7 +95,7 @@ struct DirectFile::Impl {
         std::deque<Completion> ready;
         std::mutex wake_mu;
 
-        bool init(uint32_t entries) {
+        bool init(uint32_t entries, int target_fd = -1) {
             cleanup_resources();
             evfd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
             if (evfd < 0) return false;
@@ -154,6 +155,13 @@ struct DirectFile::Impl {
             inflight_io = 0;
             submit_error = 0;
             active = true;
+            fixed_file = false;
+            if (target_fd >= 0) {
+                int fds[1] = {target_fd};
+                if (::syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_FILES, fds, 1) == 0) {
+                    fixed_file = true;
+                }
+            }
             return true;
         }
 
@@ -168,7 +176,12 @@ struct DirectFile::Impl {
             std::memset(&sqe, 0, sizeof sqe);
             const Req& r = reqs[id];
             sqe.opcode = IORING_OP_READ;
-            sqe.fd = fd;
+            if (fixed_file) {
+                sqe.flags = IOSQE_FIXED_FILE;
+                sqe.fd = 0;
+            } else {
+                sqe.fd = fd;
+            }
             sqe.off = r.offset + r.done;
             sqe.addr = (uint64_t) reinterpret_cast<uintptr_t>(static_cast<uint8_t*>(r.buffer) + r.done);
             sqe.len = r.length - r.done;
@@ -303,6 +316,10 @@ struct DirectFile::Impl {
             if (cq_ptr != MAP_FAILED && cq_ptr != sq_ptr) ::munmap(cq_ptr, cq_sz);
             cq_ptr = MAP_FAILED;
             if (sq_ptr != MAP_FAILED) { ::munmap(sq_ptr, sq_sz); sq_ptr = MAP_FAILED; }
+            if (fixed_file && ring_fd >= 0) {
+                (void) ::syscall(__NR_io_uring_register, ring_fd, IORING_UNREGISTER_FILES, nullptr, 0);
+                fixed_file = false;
+            }
             if (ring_fd >= 0) { ::close(ring_fd); ring_fd = -1; }
             sq_sz = cq_sz = sqe_sz = 0;
             sq_head = sq_tail = sq_mask = sq_array = nullptr;
@@ -433,7 +450,7 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size.store((uint64_t) st.st_size, std::memory_order_release);
 #if defined(BASALT_HAS_IO_URING)
-    if (impl_->uring.init(512)) return true;
+    if (impl_->uring.init(512, impl_->fd)) return true;
 #endif
     // one blocking read per thread: a drive serves random pages at its full rate only with a deep queue
     const int n = workers == 0 ? 256 : workers;

@@ -719,6 +719,7 @@ private:
     std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
     uint64_t token_ = 0;
+    uint64_t warmup_until_ = 0;             ///< token_ horizon for fast cold-victim warmup after forget_use()
     platform::MappedFile file_;             ///< the experts section
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup

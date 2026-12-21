@@ -222,7 +222,13 @@ void ExpertTier::begin_token(int n_tokens) {
     window_tokens_.store(std::max(n_tokens, 1), std::memory_order_relaxed);
 }
 
-void ExpertTier::forget_use() { std::fill(looks_.begin(), looks_.end(), (uint16_t) 0); }
+void ExpertTier::forget_use() {
+    std::fill(looks_.begin(), looks_.end(), (uint16_t) 0);
+    if (direct_ram_cache_) {
+        constexpr uint64_t kWarmupTokens = 24;
+        warmup_until_ = token_ + kWarmupTokens;
+    }
+}
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
     land(layer);
@@ -976,7 +982,11 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
             continue;
         }
         // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
-        if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) continue;
+        const bool normal_admit = reads_.is_open() && s_.admit_uses == 0
+                                      ? core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]])
+                                      : lk.again[i];
+        const bool in_warmup = direct_ram_cache_ && token_ < warmup_until_;
+        if (!normal_admit && !in_warmup) continue;
         const int margin = direct_ram_cache_ ? std::min(s_.admit_margin, 1) : s_.admit_margin;
         if (margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its victim
             uint64_t best = 0;
@@ -988,8 +998,11 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
             } else {
                 const int32_t vo = owner_[(size_t) vs];
                 const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
+                if (!normal_admit && lv > 0) continue;   // warmup only replaces victims untouched in the new prompt
                 if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + margin) continue;
             }
+        } else if (!normal_admit) {
+            continue;
         }
         if (!move_to_peer(layer, lk.experts[i], src))
             claim(layer, lk.experts[i], src, copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);

@@ -33,6 +33,7 @@
 #include <atomic>
 #include <cstdint>
 #include <chrono>
+#include <mutex>
 #include <functional>
 #include <memory>
 #include <string>
@@ -52,8 +53,8 @@ struct ExpertTierSpec {
         float up_softcap = 0;     ///< > 0: SiTU-GLU softcap on up (cu * tanh(u/cu))
         bool gelu = false;        ///< the GELU gate (tanh form) in place of the SwiGLU
         float relu2 = 0;          ///< > 0: gateless experts, blob [up | down], h = relu(c tanh(u / c))^2 with c = relu2
-        /// v8: optional per-expert types, relative offsets inside the layer, and exact blob sizes. Empty for uniform.
-        std::vector<int> expert_gu_type{}, expert_up_type{}, expert_d_type{};
+        /// v8: optional per-expert types, relative offsets inside the layer, exact blob sizes, and hidden widths. Empty for uniform.
+        std::vector<int> expert_gu_type{}, expert_up_type{}, expert_d_type{}, expert_n_ff{};
         std::vector<uint64_t> expert_offset{}, expert_bytes{};
         bool has_per_expert() const { return !expert_bytes.empty(); }
     };
@@ -121,6 +122,10 @@ struct ExpertTierSpec {
     /// same total), for a model whose layers miss at different rates. Empty: every layer the same, the way the first model
     /// ran them. Main card homes are always the same in every layer.
     std::vector<float> layer_weights;
+    /// Optional per-layer weights for adaptive DDR5 cache slots (empty: equal per layer).
+    std::vector<float> ram_layer_weights;
+    /// True when the final layer (e.g. MTP drafter) never runs off-card on CPU and only needs DDR5 slots for its VRAM copies.
+    bool ram_tail_vram_only = false;
     /// The main card keeps its homes whatever room RAM has: for a model whose prompts stage the RAM experts on the card
     /// and never borrow its slots. False: where RAM is roomy the card holds copies only, which a long prompt borrows.
     bool keep_homes = false;
@@ -142,6 +147,10 @@ struct ExpertTierSpec {
     int ring_pieces = 0;
     uint64_t share_stride = 0;   ///< bytes between experts in a second card's prompt staging (the largest layer's)
     int share_max_tokens = 0;    ///< most tokens of a prompt chunk
+    /// True when spilled file experts are read directly via unbuffered O_DIRECT scratch buffers by the model: skips
+    /// mapping the pack file into virtual memory, skips read_misses() RAM evictions, and keeps v8 compact RAM packing
+    /// active even with partial file spill.
+    bool direct_file_io = false;
     /// --route-tail-skip R and --route-prior LAMBDA (basalt/model/route_flags.hpp; 0 = off): the tier keeps the device
     /// table of the experts the GPUs hold that the model's decode windows route with (ExpertTier::publish_held).
     int route_tail_skip = 0;
@@ -357,6 +366,20 @@ public:
     const uint8_t* host_blob(int layer, int e) const;
     /// The pinned RAM bytes of (layer, e) when it is page-locked in host RAM (even if also resident on main VRAM), else null.
     const uint8_t* pinned_blob(int layer, int e) const;
+    /// Exact blob byte size and absolute pack file offset of (layer, e), and whether direct_file_io mode is active.
+    uint64_t blob_bytes(int layer, int e) const { return blob_bytes_at(layer, e); }
+    uint64_t blob_file_offset(int layer, int e) const { return blob_off_at(layer, e); }
+    bool direct_file_io() const { return s_.direct_file_io; }
+    /// True when direct_file_io runs an adaptive zero-reread DDR5 expert cache over uniform pinned slots.
+    bool direct_ram_cache() const { return direct_ram_cache_; }
+    /// Record a DDR5 hit from the doorbell thread so adaptive RAM eviction tracks live recency/frequency.
+    void note_direct_ram_hit(int layer, int e);
+    /// Reserve a 4096-aligned CUDA-pinned RAM slot for cold file expert `e` before its O_DIRECT read.
+    /// Returns destination pointer (and sets slot_out, evicted_out) if admitted, else nullptr (use caller scratch).
+    uint8_t* direct_ram_reserve(int layer, int e, const int32_t* protect, int n_protect, int32_t& slot_out, int32_t& evicted_out);
+    /// Commit (or release on failure) a reserved RAM slot once its O_DIRECT read finishes.
+    void direct_ram_commit(int layer, int e, int32_t slot, bool ok);
+    int64_t direct_ram_admits() const { return direct_admits_; }
     /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
@@ -670,7 +693,21 @@ private:
     std::vector<uint64_t> ram_compact_off_; ///< [layer * n_expert + e] byte offset in ram_[layer] when ram_compact_[layer]
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
-    int cover_ = 0;                         ///< experts per layer in the RAM tier
+    int cover_ = 0;                         ///< mean experts per layer in the RAM tier
+    std::vector<int32_t> ram_cover_;        ///< [layer] experts in the RAM tier for this layer
+    std::vector<size_t> ram_slot_off_;      ///< [layer] starting index in ram_owner_ / ram_slot_busy_
+    mutable std::mutex ram_mu_;             ///< guards dynamic direct_ram_cache_ slot ownership and DMA refs
+    bool direct_ram_cache_ = false;         ///< true when O_DIRECT spills admit directly into uniform pinned RAM slots
+    std::vector<int32_t> ram_owner_;        ///< [ram_slot_off_[l] + slot] expert holding this RAM slot, or -1
+    std::vector<uint8_t> ram_slot_busy_;    ///< [ram_slot_off_[l] + slot] 1 while O_DIRECT or swap spare reserves it
+    std::vector<uint16_t> ram_dma_ref_;     ///< [layer * n_expert + e] active H2D DMA transfers reading this RAM expert
+    std::vector<uint64_t> direct_stamp_;    ///< [layer * n_expert + e] doorbell-side recency stamp for RAM LRU
+    std::vector<uint16_t> direct_hits_;     ///< [layer * n_expert + e] decayed frequency counter for RAM 2Q/LFU filter
+    uint64_t direct_tick_ = 0;
+    int64_t direct_admits_ = 0;
+    int64_t direct_ram_hits_ = 0;
+    int64_t direct_ssd_reads_ = 0;
+    std::vector<int64_t> direct_ssd_layer_; ///< [layer] SSD cold misses per layer
     std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] pinned slot or -1
     std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss

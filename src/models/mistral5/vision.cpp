@@ -4,8 +4,10 @@
 #include "models/mistral5/vision.hpp"
 
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/log.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "models/mistral5/pack.hpp"
 
 #include <cublas_v2.h>
@@ -132,12 +134,63 @@ struct ImageEncoder::Impl {
     LayerSlices ls;
     // the global tensors' offsets in `globals`
     uint64_t g_patch = 0, g_ln_pre = 0, g_pre_proj = 0, g_merger = 0, g_ad_in = 0, g_ad_out = 0, g_bytes = 0;
-    uint8_t* host = nullptr;   // page-locked: globals then every layer's slices
+    struct TensorRead {
+        uint64_t file_off = 0, bytes = 0, dst_off = 0;
+        bool widen_bf16 = false;
+    };
+    int fd = -1;
+    uint64_t file_lo = ~0ull, file_hi = 0;
+    std::vector<TensorRead> reads;
+    bool lazy = false;
+    uint8_t* host = nullptr;   // host weights (CUDA-pinned when room permits, else page-aligned)
+    bool host_pinned = false;
     uint64_t host_bytes = 0;
 
-    ~Impl() {
-        if (host) cudaFreeHost(host);
+    void free_host() {
+        if (!host) return;
+        if (host_pinned) cudaFreeHost(host);
+        else platform::free_aligned(host);
+        host = nullptr;
+        host_pinned = false;
+        if (fd >= 0 && file_hi > file_lo) platform::advise_dontneed(fd, file_lo, file_hi - file_lo);
     }
+
+    bool load_host(std::string& err) {
+        if (host) return true;
+        if (cudaHostAlloc((void**) &host, host_bytes, cudaHostAllocPortable) == cudaSuccess) {
+            host_pinned = true;
+        } else {
+            (void) cudaGetLastError();
+            host = (uint8_t*) platform::alloc_aligned(host_bytes, 4096);
+            host_pinned = false;
+            if (!host) {
+                err = "out of host memory staging the image encoder";
+                return false;
+            }
+            basalt::log::warn("basalt mistral5", "image encoder: staging %.2f GiB in pageable host RAM (CUDA pinning unavailable)",
+                              (double) host_bytes / 1073741824.0);
+        }
+        for (const TensorRead& tr : reads) {
+            uint8_t* dst = host + tr.dst_off;
+            if (!platform::pread_all(fd, dst, tr.bytes, tr.file_off)) {
+                free_host();
+                err = "reading image encoder weights failed";
+                return false;
+            }
+            if (tr.widen_bf16) {   // widen in place, from the end
+                const uint64_t n = tr.bytes / 2;
+                const uint16_t* s = (const uint16_t*) dst;
+                float* d = (float*) dst;
+                for (uint64_t i = n; i-- > 0;) {
+                    const uint32_t u = (uint32_t) s[i] << 16;
+                    std::memcpy(d + i, &u, 4);
+                }
+            }
+        }
+        return true;
+    }
+
+    ~Impl() { free_host(); }
     int max_patches() const {
         const int side = (image - 1) / kCell + 1;
         return side * side * 4;
@@ -182,7 +235,13 @@ struct ImageEncoder::Impl {
 ImageEncoder::ImageEncoder() = default;
 ImageEncoder::~ImageEncoder() = default;
 
+bool ImageEncoder::resident() const { return impl_ && impl_->host != nullptr; }
+
 uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes : 0; }
+
+void ImageEncoder::release() {
+    if (impl_ && impl_->lazy) impl_->free_host();
+}
 
 uint64_t ImageEncoder::region_bytes() const { return impl_ ? impl_->carve(nullptr, impl_->max_patches()).bytes : 0; }
 
@@ -194,9 +253,11 @@ uint64_t ImageEncoder::staged_bytes(const Geometry& g) {
     return globals + (uint64_t) g.v_layers * layer;
 }
 
-bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
+bool ImageEncoder::prepare(const Pack& pack, int fd, std::string& err) {
     const Geometry& g = pack.geo;
     auto m = std::make_unique<Impl>();
+    m->fd = fd;
+    m->lazy = true;
     m->W = g.v_width;
     m->F = g.v_ff;
     m->heads = g.v_heads;
@@ -252,45 +313,42 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
         err = "the encoder's staged size differs from its plan";
         return false;
     }
-    if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's weights", err))
-        return false;
-    auto read = [&](const std::string& name, int type, uint64_t bytes, uint8_t* dst) {
+    auto record = [&](const std::string& name, int type, uint64_t bytes, uint64_t dst_off, bool widen) {
         const TensorRef* t = pack.find(name);
         if (!t || t->type != type || t->bytes != bytes) {
             err = name + ": missing or not of the encoder's shape";
             return false;
         }
-        if (!platform::pread_all(fd, dst, bytes, t->offset)) {
-            err = "reading " + name + " failed";
-            return false;
-        }
+        m->file_lo = std::min(m->file_lo, t->offset);
+        m->file_hi = std::max(m->file_hi, t->offset + t->bytes);
+        m->reads.push_back({t->offset, bytes, dst_off, widen});
         return true;
     };
     for (const Want& w : globals) {
-        uint8_t* dst = m->host + *w.at;
-        if (!read(w.name, w.type, w.bytes, dst)) return false;
-        if (w.name == "v.patch_embd") {   // widen in place, from the end
-            const uint64_t n = w.bytes / 2;
-            const uint16_t* s = (const uint16_t*) dst;
-            float* d = (float*) dst;
-            for (uint64_t i = n; i-- > 0;) {
-                const uint32_t u = (uint32_t) s[i] << 16;
-                std::memcpy(d + i, &u, 4);
-            }
-        }
+        if (!record(w.name, w.type, w.bytes, *w.at, w.name == "v.patch_embd")) return false;
     }
     for (int l = 0; l < m->layers; ++l) {
-        uint8_t* base = m->host + m->g_bytes + (uint64_t) l * ls.bytes;
+        const uint64_t base = m->g_bytes + (uint64_t) l * ls.bytes;
         const std::string b = "v.blk." + std::to_string(l) + ".";
-        if (!read(b + "attn_qkv", kTypeBF16, (uint64_t) 3 * W * W * 2, base + ls.qkv) ||
-            !read(b + "attn_out", kTypeBF16, (uint64_t) W * W * 2, base + ls.out) ||
-            !read(b + "ffn_gate_up", kTypeBF16, (uint64_t) 2 * F * W * 2, base + ls.gate_up) ||
-            !read(b + "ffn_down", kTypeBF16, (uint64_t) W * F * 2, base + ls.down) ||
-            !read(b + "attn_norm", kTypeF32, (uint64_t) W * 4, base + ls.attn_norm) ||
-            !read(b + "ffn_norm", kTypeF32, (uint64_t) W * 4, base + ls.ffn_norm))
+        if (!record(b + "attn_qkv", kTypeBF16, (uint64_t) 3 * W * W * 2, base + ls.qkv, false) ||
+            !record(b + "attn_out", kTypeBF16, (uint64_t) W * W * 2, base + ls.out, false) ||
+            !record(b + "ffn_gate_up", kTypeBF16, (uint64_t) 2 * F * W * 2, base + ls.gate_up, false) ||
+            !record(b + "ffn_down", kTypeBF16, (uint64_t) W * F * 2, base + ls.down, false) ||
+            !record(b + "attn_norm", kTypeF32, (uint64_t) W * 4, base + ls.attn_norm, false) ||
+            !record(b + "ffn_norm", kTypeF32, (uint64_t) W * 4, base + ls.ffn_norm, false))
             return false;
     }
     impl_ = std::move(m);
+    return true;
+}
+
+bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
+    if (!prepare(pack, fd, err)) return false;
+    impl_->lazy = false;
+    if (!impl_->load_host(err)) {
+        impl_.reset();
+        return false;
+    }
     return true;
 }
 
@@ -330,6 +388,11 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, c
 }
 
 bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& out, std::string& err) {
+    if (!impl_) {
+        err = "no image encoder";
+        return false;
+    }
+    if (!impl_->load_host(err)) return false;
     const Impl& m = *impl_;
     const int gx = p.cols * 2, gy = p.rows * 2, n = gx * gy, W = m.W, F = m.F, E = m.E, H = m.heads, hd = m.hd;
     const int pp = 3 * m.patch * m.patch, nm = n / 4;

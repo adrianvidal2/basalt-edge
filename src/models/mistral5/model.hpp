@@ -116,6 +116,7 @@ public:
     const float* output_norm() const { return output_norm_; }
     KvFmt kv_fmt() const { return kv_; }
     int device() const { return device_; }
+    int fd() const { return fd_; }
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
     core::ExpertTier* tier() const { return tier_.get(); }
@@ -124,6 +125,11 @@ public:
     int stage_experts() const { return stage_experts_; }
     uint64_t stage_slot() const { return stage_slot_; }
     bool experts_off() const;
+    bool ragged_experts() const {
+        for (const ExpertLayer& el : pack_.experts)
+            if (el.has_per_expert()) return true;
+        return false;
+    }
     uint64_t weight_bytes() const { return weight_bytes_; }
     ImageEncoder& encoder() const { return vis_; }
     /// The slots a start runs (--max-running): each a session; with more than one, their windows batch.

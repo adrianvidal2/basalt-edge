@@ -54,6 +54,12 @@ constexpr int kAdmitMargin = 2;
 constexpr float kLayerSlotWeights[29] = {1.412f, 1.412f, 1.412f, 1.265f, 1.353f, 1.294f, 1.0f,   0.971f, 1.088f, 0.824f,
                                          0.882f, 0.824f, 0.912f, 0.853f, 1.0f,   0.735f, 0.971f, 0.794f, 1.059f, 1.0f,
                                          0.941f, 0.735f, 0.794f, 0.794f, 0.824f, 0.824f, 0.971f, 1.059f, 1.9f};
+// Water-filling DDR5 cache weights for the 28 routed MoE layers under SSD spill: early layers (0-5) have 4-7x
+// higher tail-routing entropy than mid/late layers (15, 21), so concentrating DDR5 slots there equalizes marginal
+// SSD misses per slot across all layers at identical total RAM footprint.
+constexpr float kRamLayerWeights[28] = {2.137f, 2.260f, 2.041f, 1.673f, 2.060f, 1.514f, 1.025f, 0.838f, 1.150f, 0.621f,
+                                        0.667f, 0.640f, 0.751f, 0.645f, 0.883f, 0.418f, 0.838f, 0.603f, 0.925f, 0.848f,
+                                        0.805f, 0.441f, 0.581f, 0.568f, 0.642f, 0.666f, 0.762f, 0.999f};
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeMxfp8 = 46;
@@ -420,15 +426,21 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
     }
-    for (const ExpertLayer& el : pack_.experts)
-        if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
+    const uint64_t full_blob = (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17;
+    for (const ExpertLayer& el : pack_.experts) {
+        if (el.has_per_expert()) {
+            if (el.blob_bytes == 0 || el.blob_bytes > full_blob)
+                return fail("experts.layout: a v8 layer blob size exceeds the model geometry");
+        } else if (el.blob_bytes != full_blob) {
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
+        }
+    }
 
-    // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
+    // [vision] validate the encoder's tensors now; weights stage into host RAM on demand when a picture arrives
     if (req.vision) {
         if (!g.vision) return fail("--vision: the pack has no image encoder");
-        if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
-        basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
+        if (!vis_.prepare(pack_, fd_, err)) return fail("vision: " + err);
+        basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged on demand (0 MiB at rest), a picture takes %.2f GiB of the card "
                           "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
     }
 
@@ -478,7 +490,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
 // which a long prompt and SLEEP give back.
 bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err) {
     const Geometry& g = pack_.geo;
-    const uint64_t slot = expert_slot(pack_.experts);
+    const uint64_t full_blob = (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17;
+    const uint64_t slot = std::max(expert_slot(pack_.experts), (full_blob + 255) / 256 * 256);
     const int layers = (int) pack_.experts.size();
     stage_slot_ = slot;
     core::ExpertTierSpec s;
@@ -496,7 +509,15 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         lay.offset = el.offset;
         lay.blob_bytes = el.blob_bytes;
         lay.relu2 = g.clamp;
-        s.layers.push_back(lay);
+        if (el.has_per_expert()) {
+            lay.expert_gu_type = el.expert_gu_type;
+            lay.expert_up_type = el.expert_gu_type;
+            lay.expert_d_type = el.expert_d_type;
+            lay.expert_n_ff = el.expert_n_ff;
+            lay.expert_offset = el.expert_offset;
+            lay.expert_bytes = el.expert_bytes;
+        }
+        s.layers.push_back(std::move(lay));
     }
     s.path = req.paths.front();
     s.fd = fd_;
@@ -528,12 +549,16 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
-    if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
+    if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1) {   // the drafter's block last
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
+        s.ram_layer_weights.assign(std::begin(kRamLayerWeights), std::begin(kRamLayerWeights) + g.n_moe);
+        s.ram_tail_vram_only = (layers == g.n_moe + 1) && req.gpus.cards.size() <= 1;
+    }
     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
         s.profile_layers = g.n_moe + 1;
         s.profile_layer_lo = 0;
     }
+    s.direct_file_io = req.expert_io != "mmap";
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
@@ -565,7 +590,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         for (int l = 0; l < layers; ++l) {
             int off = 0;
             for (int e = 0; e < pack_.geo.n_expert; ++e)
-                off += tier_->locate(l, e).dev == nullptr;
+                off += (tier_->locate(l, e).dev == nullptr || pack_.experts[(size_t) l].n_ff_at(e, pack_.geo.n_ff_exp) < pack_.geo.n_ff_exp);
             max_off = std::max(max_off, off);
         }
         prompt_reserve_bytes_ = PromptPath::reserve_bytes(pack_.geo, ctx_) + 2ull * (uint64_t) max_off * stage_slot_;

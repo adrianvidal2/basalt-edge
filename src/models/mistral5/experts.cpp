@@ -1,12 +1,14 @@
 // src/models/mistral5/experts.cpp - see experts.hpp.
 #include "models/mistral5/experts.hpp"
 
+#include "basalt/core/file_reads.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
+#include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/peer_direct.hpp"
@@ -36,6 +38,8 @@ struct TierExperts::Impl {
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
+    uint16_t* d_ff_tab = nullptr;          // [layer][n_expert] per-expert n_ff when v8 ragged is active (null when uniform)
+    std::vector<cpu::NativeFmt> expert_fmt; // [layer * n_expert] per-expert CPU formats when v8 ragged is active
     std::vector<uint8_t> on_card;        // [layer * n_expert + e]
     std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by the layer's second card
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
@@ -71,6 +75,18 @@ struct TierExperts::Impl {
     std::vector<int32_t> uniq;           // [pairs] a layer's distinct choices
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
+    bool use_direct = false;
+    core::FileReads direct_reads;
+    uint8_t* direct_arena = nullptr;
+    uint64_t direct_stride = 0;
+    int direct_slots = 0;
+    struct ColdPair { int e, r, p; };
+    std::vector<ColdPair> cold_pairs;
+    std::vector<int> cold_ids;
+    std::vector<int> cold_slot;
+    std::vector<core::FileReads::Blob> cold_blobs;
+    std::vector<int32_t> cold_ram_slot[2];
+    std::vector<uint8_t*> cold_dst[2];
     kernels::NativeExpertLayout layout{};   // the card's experts' kernels, which a second card runs too (same bits)
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
     std::thread server;
@@ -95,11 +111,17 @@ struct TierExperts::Impl {
             if (e) cudaEventDestroy(e);
         if (seq) cudaFree(seq);
         if (d_tab) cudaFree(d_tab);
+        if (d_ff_tab) cudaFree(d_ff_tab);
         if (log_done) cudaEventDestroy(log_done);
         if (d_log) cudaFree(d_log);
         for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab, (void*) h_log})
             if (p) cudaFreeHost(p);
         if (acts) platform::free_aligned(acts);
+        if (direct_reads.is_open()) {
+            std::string rerr;
+            direct_reads.wait(rerr);
+        }
+        if (direct_arena) platform::free_aligned(direct_arena);
     }
 
     void fail(const std::string& why) {
@@ -133,27 +155,112 @@ struct TierExperts::Impl {
         }
         std::fill(job_of.begin(), job_of.end(), -1);
         std::fill(quant.begin(), quant.end(), 0);
+        cold_pairs.clear();
+        cold_ids.clear();
         int nj = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
             if (peer_only || e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e]) continue;
+            quant[(size_t) r] = 1;
+            const uint8_t* bptr = blob[base + e];
+            if (!bptr) {
+                if (use_direct) {
+                    if (cold_slot[(size_t) e] < 0) {
+                        cold_slot[(size_t) e] = (int) cold_ids.size();
+                        cold_ids.push_back(e);
+                    }
+                    cold_pairs.push_back({e, r, p});
+                }
+                continue;
+            }
             int& j = job_of[(size_t) e];
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
+                if (j < 0 && tier->direct_ram_cache()) tier->note_direct_ram_hit(layer, e);
                 j = nj++;
                 jobs[(size_t) j] = cpu::ExpertJobMulti{};
-                jobs[(size_t) j].blob = blob[base + e];
+                jobs[(size_t) j].blob = bptr;
+                if (!expert_fmt.empty()) jobs[(size_t) j].fmt = &expert_fmt[base + e];
             }
             cpu::ExpertJobMulti& job = jobs[(size_t) j];
             job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
             job.out[job.nt++] = out_m + (size_t) p * width;
-            quant[(size_t) r] = 1;
         }
+        const bool adapt_ram = tier->direct_ram_cache();
+        auto start_cold_batch = [&](size_t b0, size_t b1, int buf) {
+            uint8_t* dst_base = direct_arena + (size_t) buf * (size_t) direct_slots * (size_t) direct_stride;
+            cold_blobs.clear();
+            for (size_t i = b0; i < b1; ++i) {
+                const int e = cold_ids[i];
+                const size_t kslot = i - b0;
+                int32_t rslot = -1, evicted = -1;
+                uint8_t* dst = adapt_ram ? tier->direct_ram_reserve(layer, e, ids_m, n, rslot, evicted) : nullptr;
+                if (dst) {
+                    if (evicted >= 0) blob[base + (size_t) evicted] = nullptr;
+                } else {
+                    dst = dst_base + kslot * (size_t) direct_stride;
+                }
+                cold_ram_slot[buf][kslot] = rslot;
+                cold_dst[buf][kslot] = dst;
+                cold_blobs.push_back({tier->blob_file_offset(layer, e), tier->blob_bytes(layer, e), dst});
+            }
+            direct_reads.start(cold_blobs);
+        };
+        if (!cold_ids.empty()) start_cold_batch(0, std::min<size_t>(cold_ids.size(), (size_t) direct_slots), 0);
         const cpu::NativeFmt& f = tier->fmt(layer);
         for (int r = 0; r < rows; ++r)
             if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
         if (nj > 0) {
             tier->pool()->start_split_multi_native(f, jobs.data(), nj);
             tier->pool()->finish_split_multi_native();
+        }
+        if (!cold_ids.empty()) {
+            for (size_t b0 = 0, ci = 0; b0 < cold_ids.size(); b0 += (size_t) direct_slots, ++ci) {
+                const int buf = (int) (ci & 1);
+                const size_t b1 = std::min(cold_ids.size(), b0 + (size_t) direct_slots);
+                std::string rerr;
+                if (!direct_reads.wait(rerr)) {
+                    for (size_t i = b0; i < b1; ++i) {
+                        const int32_t rs = cold_ram_slot[buf][i - b0];
+                        if (rs >= 0) tier->direct_ram_commit(layer, cold_ids[i], rs, false);
+                    }
+                    for (int e : cold_ids) cold_slot[(size_t) e] = -1;
+                    fail(rerr);
+                    return;
+                }
+                for (size_t i = b0; i < b1; ++i) {
+                    const size_t kslot = i - b0;
+                    const int32_t rs = cold_ram_slot[buf][kslot];
+                    if (rs >= 0) {
+                        tier->direct_ram_commit(layer, cold_ids[i], rs, true);
+                        blob[base + (size_t) cold_ids[i]] = cold_dst[buf][kslot];
+                    }
+                }
+                if (b1 < cold_ids.size()) {
+                    const size_t nb1 = std::min(cold_ids.size(), b1 + (size_t) direct_slots);
+                    start_cold_batch(b1, nb1, 1 - buf);
+                }
+                std::fill(job_of.begin(), job_of.end(), -1);
+                int cnj = 0;
+                for (const ColdPair& cp : cold_pairs) {
+                    const int idx = cold_slot[(size_t) cp.e];
+                    if (idx < (int) b0 || idx >= (int) b1) continue;
+                    int& j = job_of[(size_t) cp.e];
+                    if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
+                        j = cnj++;
+                        jobs[(size_t) j] = cpu::ExpertJobMulti{};
+                        jobs[(size_t) j].blob = cold_dst[buf][(size_t) (idx - (int) b0)];
+                        if (!expert_fmt.empty()) jobs[(size_t) j].fmt = &expert_fmt[base + cp.e];
+                    }
+                    cpu::ExpertJobMulti& job = jobs[(size_t) j];
+                    job.nact[job.nt] = acts + (size_t) cp.r * cpu::kNativeActBytes;
+                    job.out[job.nt++] = out_m + (size_t) cp.p * width;
+                }
+                if (cnj > 0) {
+                    tier->pool()->start_split_multi_native(f, jobs.data(), cnj);
+                    tier->pool()->finish_split_multi_native();
+                }
+            }
+            for (int e : cold_ids) cold_slot[(size_t) e] = -1;
         }
         std::string err;
         if (peer_on && !peer->finish(out_m, err)) fail("the second card: " + err);
@@ -223,9 +330,12 @@ struct TierExperts::Impl {
                 unsigned long long t = 0;
                 const uint8_t* hb = nullptr;
                 if (s.dev) t = (unsigned long long) s.dev;
-                else if (!s.peer && !(hb = tier->host_blob(l, e))) {
-                    err = "mistral5: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place";
-                    return false;
+                else if (!s.peer) {
+                    hb = tier->host_blob(l, e);
+                    if (!hb && !use_direct) {
+                        err = "mistral5: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place";
+                        return false;
+                    }
                 }
                 changed = changed || h_tab[base + e] != t;
                 if (pd) pd->set(l, e, s.dev ? nullptr : s.peer);
@@ -385,6 +495,46 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         p.pd = PeerDirect::make(tier, g, why);
         if (!p.pd) basalt::log::warn("basalt mistral5", "peer exchange through the host: %s", why.c_str());
     }
+    if (m.ragged_experts()) {
+        p.expert_fmt.resize(tab_n);
+        std::vector<uint16_t> h_ff(tab_n, (uint16_t) g.n_ff_exp);
+        for (int l = 0; l < p.n_layers; ++l) {
+            const ExpertLayer& el = m.pack().experts[(size_t) l];
+            for (int e = 0; e < p.n_expert; ++e) {
+                const int ff = el.n_ff_at(e, g.n_ff_exp);
+                h_ff[(size_t) l * p.n_expert + e] = (uint16_t) ff;
+                cpu::NativeFmt nf;
+                if (!cpu::native_fmt(39, 39, g.n_latent, ff, nf, err)) return nullptr;
+                cpu::native_fmt_gateless(nf, g.clamp);
+                p.expert_fmt[(size_t) l * p.n_expert + e] = nf;
+            }
+        }
+        if (cudaMalloc(&p.d_ff_tab, tab_n * sizeof(uint16_t)) != cudaSuccess ||
+            cudaMemcpy(p.d_ff_tab, h_ff.data(), tab_n * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaGetLastError();
+            err = "mistral5: cannot upload ragged expert width table";
+            return nullptr;
+        }
+    }
+    p.use_direct = tier.direct_file_io() && tier.spill().experts > 0;
+    if (p.use_direct) {
+        const uint64_t align = platform::DirectFile::alignment();
+        p.direct_stride = (m.stage_slot() + align - 1) & ~(align - 1);
+        p.direct_slots = std::min(p.pairs, 16);
+        p.direct_arena = (uint8_t*) platform::alloc_aligned(2 * (size_t) p.direct_slots * (size_t) p.direct_stride, align);
+        if (!p.direct_arena || !p.direct_reads.open(m.flags().paths.front(), m.fd(), err, /*mapped_elsewhere=*/false)) {
+            if (err.empty()) err = "mistral5: cannot set up O_DIRECT expert scratch";
+            return nullptr;
+        }
+        p.cold_slot.assign((size_t) g.n_expert, -1);
+        p.cold_pairs.reserve((size_t) p.pairs);
+        p.cold_ids.reserve((size_t) p.pairs);
+        p.cold_blobs.reserve((size_t) p.direct_slots);
+        p.cold_ram_slot[0].assign((size_t) p.direct_slots, -1);
+        p.cold_ram_slot[1].assign((size_t) p.direct_slots, -1);
+        p.cold_dst[0].assign((size_t) p.direct_slots, nullptr);
+        p.cold_dst[1].assign((size_t) p.direct_slots, nullptr);
+    }
     if (!p.place(nullptr, err) || cudaDeviceSynchronize() != cudaSuccess) {
         if (err.empty()) err = "mistral5: cannot write the expert tables";
         return nullptr;
@@ -393,14 +543,21 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.off = true;
     if (p.off) {
         p.server = std::thread([&p] { p.serve(); });
-        basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s)",
-                          tier.pool()->workers(), tier.peer() ? ", beside the second card's" : "");
+        basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s%s)",
+                          tier.pool()->workers(), tier.peer() ? ", beside the second card's" : "",
+                          p.use_direct ? (p.direct_reads.unbuffered()
+                                              ? (tier.direct_ram_cache() ? ", O_DIRECT adaptive RAM cache" : ", O_DIRECT spill")
+                                              : ", async file spill")
+                                       : "");
     }
     return out;
 }
 
 bool TierExperts::off_card() const { return impl_->off; }
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
+const uint16_t* TierExperts::ff_tab(int l) const {
+    return impl_->d_ff_tab ? impl_->d_ff_tab + (size_t) l * impl_->n_expert : nullptr;
+}
 
 int32_t* TierExperts::choices(int l) const { return impl_->d_log + (size_t) l * impl_->pairs; }
 
@@ -411,7 +568,8 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
     p.wake();
     // The drafter uses the final layer. Only earlier layers promote experts, within their own
     // slots. With its table still current, leave those copies in flight until the next window.
-    if (draft && p.tables && p.tier->peers().empty() && !p.tier->tier_failed() && p.same_backing() &&
+    if (draft && p.tables && p.tier->peers().empty() && !p.tier->tier_failed() &&
+        (p.same_backing() || p.tier->direct_ram_cache()) &&
         p.n_layers == p.learn_layers + 1) {
         const auto& res = p.tier->residency_table();
         if (res.size() == p.seen_res.size() && res.size() == p.tab_n() &&

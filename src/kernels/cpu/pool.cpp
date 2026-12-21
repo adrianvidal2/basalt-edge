@@ -458,8 +458,9 @@ void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
     const int n = fused_n_, pg = group_gu_parts_, pd = group_d_parts_, G = n_groups_;
     if (i < n * pg) {
         const int e = i / pg, part = i % pg;
+        const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
         int lo = 0, hi = 0;
-        group_rows(g, G, (int) nfmt_->n_ff, lo, hi);
+        group_rows(g, G, (int) jf.n_ff, lo, hi);
         native_gu_range(e, lo + part_row_tail(part, pg, hi - lo, group_tail_),
                         lo + part_row_tail(part + 1, pg, hi - lo, group_tail_));
         FusedExpert& fe = fused_[(size_t) e];
@@ -526,8 +527,9 @@ void ExpertPool::drain(int id, uint32_t epoch) {
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
             if ((int) i < n * pg) {
                 const int e = (int) i / pg, part = (int) i % pg;
-                native_gu_range(e, part_row_gran(part, pg, (int) nfmt_->n_ff, fused_gu_gran_),
-                                part_row_gran(part + 1, pg, (int) nfmt_->n_ff, fused_gu_gran_));
+                const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
+                native_gu_range(e, part_row_gran(part, pg, (int) jf.n_ff, fused_gu_gran_),
+                                part_row_gran(part + 1, pg, (int) jf.n_ff, fused_gu_gran_));
                 FusedExpert& fe = fused_[(size_t) e];
                 if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     native_quantize(e);

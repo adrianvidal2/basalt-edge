@@ -298,13 +298,15 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
 void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids) {
     const int LT = g_.n_latent, k = g_.n_used;
     TierExperts& ex = *m_.experts();
+    const uint16_t* fft = ex.ff_tab(mw.layer);
     bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
-    bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+    bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_,
+                 nullptr, nullptr, nullptr, fft, fft ? w.ex_ff : nullptr);
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
     const int pairs = rows * k;
     bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
-                              w.ex_scr, w.ex_rows, stream_);
+                              w.ex_scr, w.ex_rows, stream_, 0, fft ? w.ex_ff : nullptr);
 }
 
 // A window's squared ReLU in place, its q8_1 codes in w.xq for the product after it.

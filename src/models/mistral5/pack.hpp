@@ -69,7 +69,14 @@ struct TensorRef {
 
 struct ExpertLayer {
     int gu_type = 0, d_type = 0;
-    uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section
+    uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section; max blob_bytes when v8 ragged
+    /// v8: optional per-expert types, relative offsets inside the layer, exact blob sizes, and hidden widths (n_ff).
+    std::vector<int> expert_gu_type, expert_d_type, expert_n_ff;
+    std::vector<uint64_t> expert_offset, expert_bytes;
+    bool has_per_expert() const { return !expert_bytes.empty(); }
+    int n_ff_at(int e, int fallback) const {
+        return !expert_n_ff.empty() ? expert_n_ff[(size_t) e] : fallback;
+    }
 };
 
 struct Pack {

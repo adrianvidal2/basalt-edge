@@ -21,6 +21,63 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     uint64_t max_blob = 0;
     for (const ExpertTierSpec::Layer& e : s_.layers) max_blob = std::max<uint64_t>(max_blob, e.blob_bytes);
     cover_ = homes_.ram;
+    ram_cover_.assign((size_t) n_layers_, cover_);
+    if (s_.direct_file_io && homes_.file > 0 && cover_ > 0 && homes_.main == 0 && homes_.peer == 0 &&
+        !s_.ram_layer_weights.empty()) {
+        const int active_layers = (s_.ram_tail_vram_only && n_layers_ > 1) ? (n_layers_ - 1) : n_layers_;
+        if ((int) s_.ram_layer_weights.size() >= active_layers) {
+            const int64_t total_slots = (int64_t) cover_ * (int64_t) n_layers_;
+            int64_t tail_slots = 0;
+            if (active_layers < n_layers_) {
+                const int64_t need_tail = std::max<int64_t>(base_n(n_layers_ - 1), s_.top_k);
+                tail_slots = std::min<int64_t>(cover_, need_tail);
+                ram_cover_[(size_t) (n_layers_ - 1)] = (int32_t) tail_slots;
+            }
+            const int64_t budget = total_slots - tail_slots;
+            auto min_for = [&](int l) {
+                return std::min<int64_t>(n_expert_, std::max<int64_t>(base_n(l), std::min<int64_t>(cover_, std::max(s_.top_k, 1))));
+            };
+            double wsum = 0.0;
+            for (int l = 0; l < active_layers; ++l) wsum += std::max(0.05, (double) s_.ram_layer_weights[(size_t) l]);
+            int64_t used = 0;
+            std::vector<std::pair<double, int>> rem;
+            rem.reserve((size_t) active_layers);
+            for (int l = 0; l < active_layers; ++l) {
+                const double w = std::max(0.05, (double) s_.ram_layer_weights[(size_t) l]);
+                const double exact = (double) budget * (w / wsum);
+                const int64_t base_c = std::clamp<int64_t>((int64_t) exact, min_for(l), n_expert_);
+                ram_cover_[(size_t) l] = (int32_t) base_c;
+                used += base_c;
+                rem.push_back({exact - (double) base_c, l});
+            }
+            std::sort(rem.begin(), rem.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            while (used < budget) {
+                bool moved = false;
+                for (const auto& [frac, l] : rem) {
+                    (void) frac;
+                    if (used >= budget) break;
+                    if (ram_cover_[(size_t) l] < n_expert_) {
+                        ++ram_cover_[(size_t) l];
+                        ++used;
+                        moved = true;
+                    }
+                }
+                if (!moved) break;
+            }
+            while (used > budget) {
+                bool moved = false;
+                for (int i = (int) rem.size() - 1; i >= 0 && used > budget; --i) {
+                    const int l = rem[(size_t) i].second;
+                    if (ram_cover_[(size_t) l] > min_for(l)) {
+                        --ram_cover_[(size_t) l];
+                        --used;
+                        moved = true;
+                    }
+                }
+                if (!moved) break;
+            }
+        }
+    }
     ram_.assign((size_t) n_layers_, nullptr);
     ram_idx_.assign((size_t) n_layers_ * n_expert_, -1);
     spare_.assign((size_t) n_layers_, -1);
@@ -55,6 +112,10 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (int l = 0; l < n_layers_; ++l) {
         std::vector<int> held;
         int n_main = 0, n_peer = 0;
+        if (homes_.main == 0 && homes_.peer == 0 && !ram_cover_.empty()) {
+            const int take = std::min(ram_cover_[(size_t) l], n_expert_);
+            for (int r = 0; r < take; ++r) held.push_back(ranked(l, r));
+        } else {
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;
@@ -99,6 +160,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 case core::policy::Place::File: break;
             }
         }
+        }
         std::sort(held.begin(), held.end());
         for (size_t i = 0; i < held.size(); ++i) ram_idx_[(size_t) l * n_expert_ + held[i]] = (int32_t) i;
     }
@@ -107,10 +169,11 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_compact_span_.assign((size_t) n_layers_, 0);
     ram_compact_off_.assign((size_t) n_layers_ * n_expert_, 0);
     if (cover_ > 0) {
+        direct_ram_cache_ = s_.direct_file_io && homes_.file > 0;
         for (int l = 0; l < n_layers_; ++l) {
-            // When all RAM-homed experts of a v8 layer stay pinned in RAM with zero file spill,
-            // pack them contiguously at their exact sizes (0 spare needed, saving ~35-45% RAM).
-            // With homes_.main > 0, spare_[l] = -1 keeps GPU homes pinned while ext_ copies remain dynamic LRU.
+            // When all RAM-homed experts of a v8 layer fit in RAM (zero file spill), pack them contiguously at their
+            // exact sizes (0 spare needed, saving ~35-45% RAM). Under direct_file_io with partial file spill, keep
+            // uniform blob_bytes slots so any of the n_expert_ experts can be admitted into DDR5 on O_DIRECT miss.
             if (has_per_expert(l) && homes_.file == 0) {
                 ram_compact_[(size_t) l] = 1;
                 spare_[(size_t) l] = -1;
@@ -124,8 +187,46 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 }
                 ram_compact_span_[(size_t) l] = off;
             } else {
-                spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
+                spare_[(size_t) l] = ram_cover_[(size_t) l];   // one more RAM place per layer takes the experts on the move
             }
+        }
+        if (direct_ram_cache_) {
+            ram_slot_off_.assign((size_t) n_layers_, 0);
+            size_t total_slots = 0;
+            for (int l = 0; l < n_layers_; ++l) {
+                ram_slot_off_[(size_t) l] = total_slots;
+                total_slots += (size_t) (ram_cover_[(size_t) l] + 1);
+            }
+            ram_owner_.assign(total_slots, -1);
+            ram_slot_busy_.assign(total_slots, 0);
+            ram_dma_ref_.assign((size_t) n_layers_ * (size_t) n_expert_, 0);
+            direct_stamp_.assign((size_t) n_layers_ * (size_t) n_expert_, 0);
+            direct_hits_.assign((size_t) n_layers_ * (size_t) n_expert_, 0);
+            direct_ssd_layer_.assign((size_t) n_layers_, 0);
+            direct_tick_ = 0;
+            direct_admits_ = 0;
+            direct_ram_hits_ = 0;
+            direct_ssd_reads_ = 0;
+            for (int l = 0; l < n_layers_; ++l) {
+                const size_t sbase = ram_slot_off_[(size_t) l];
+                const int32_t lim = ram_cover_[(size_t) l];
+                for (int e = 0; e < n_expert_; ++e) {
+                    const int32_t s = ram_idx_[(size_t) l * n_expert_ + e];
+                    if (s >= 0 && s <= lim) ram_owner_[sbase + (size_t) s] = e;
+                }
+                if (homes_.main == 0 && homes_.peer == 0) {
+                    // Copies-only single-card mode never swaps homes out to spare_; expose the extra slot as live DDR5 cache.
+                    spare_[(size_t) l] = -1;
+                } else if (spare_[(size_t) l] >= 0 && spare_[(size_t) l] <= lim) {
+                    ram_slot_busy_[sbase + (size_t) spare_[(size_t) l]] = 1;
+                }
+            }
+            std::string dist;
+            for (int l = 0; l < n_layers_; ++l) {
+                if (l > 0) dist.push_back(' ');
+                dist += std::to_string(ram_cover_[(size_t) l]);
+            }
+            basalt::log::info(s_.area.c_str(), "RAM expert tier slots by layer: %s", dist.c_str());
         }
     }
     ram_t0_ = std::chrono::steady_clock::now();
@@ -137,7 +238,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         if (cover_ <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l]
                                   ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
+                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (ram_cover_[(size_t) l] + 1);
         ram_total += core::ram_padded(span);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
@@ -145,7 +246,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
+        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l]
+                                                       : el.blob_bytes * (uint64_t) (ram_cover_[(size_t) l] + 1);
         if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
@@ -190,6 +292,20 @@ bool ExpertTier::attach(std::string& err) {
     if (homes_.main == 0 && !seed_copies(0, /*base_shares=*/true)) {
         err = s_.name + ": failed to seed the VRAM expert tier";
         return false;
+    }
+    if (direct_ram_cache_) {
+        std::lock_guard<std::mutex> lk(ram_mu_);
+        // Seed initial LRU stamps so duplicate VRAM copies (stamp 0) are reclaimed first, turning VRAM+DDR5
+        // into an exclusive cache, followed by lowest-ranked static DDR5 entries.
+        direct_tick_ = (uint64_t) n_expert_ + 1ull;
+        for (int l = 0; l < n_layers_; ++l) {
+            for (int r = 0; r < n_expert_; ++r) {
+                const int e = ranked(l, r);
+                const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
+                if (ram_idx_[idx] >= 0)
+                    direct_stamp_[idx] = res_[idx] >= 0 ? 0ull : (uint64_t) (n_expert_ - r);
+            }
+        }
     }
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too

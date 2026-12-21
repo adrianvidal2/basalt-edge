@@ -7,6 +7,8 @@
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/kernels/expert_plan.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/row_norm.hpp"
@@ -783,6 +785,217 @@ void test_head_screen() {
 }
 
 
+void test_ragged_mxfp4() {
+    namespace bk = basalt::kernels;
+    constexpr int LT = 768, F_MAX = 4096, NE = 8, K = 4;
+    constexpr float kClamp = 16.0f;
+    const int widths[NE] = {32, 96, 128, 1536, 2816, 4096, 4064, 512};
+    const size_t up_row = (size_t) (LT / 32) * 17;
+    const size_t full_up = (size_t) F_MAX * up_row;
+    const size_t full_d_row = (size_t) (F_MAX / 32) * 17;
+    const size_t full_blob = full_up + (size_t) LT * full_d_row;
+
+    static constexpr int8_t kMxfp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    auto dequant_mxfp4_row = [&](const uint8_t* row, int n_cols, std::vector<double>& out) {
+        out.resize((size_t) n_cols);
+        for (int b = 0; b < n_cols / 32; ++b) {
+            const uint8_t* blk = row + (size_t) b * 17;
+            const uint8_t e = blk[0];
+            const uint32_t bits = e < 2 ? (uint32_t) 0x00200000u << e : (uint32_t) (e - 1) << 23;
+            float df = 0.0f;
+            std::memcpy(&df, &bits, 4);
+            const double d = (double) df;
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t q = blk[1 + j];
+                out[(size_t) b * 32 + j] = d * (double) kMxfp4[q & 0xf];
+                out[(size_t) b * 32 + 16 + j] = d * (double) kMxfp4[q >> 4];
+            }
+        }
+    };
+
+    std::mt19937 rng(20261220);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_int_distribution<int> exp_dist(121, 127);
+
+    std::vector<std::vector<uint8_t>> ragged_blobs(NE), padded_blobs(NE);
+    std::vector<uint8_t*> d_ragged(NE), d_padded(NE);
+    std::vector<unsigned long long> h_tab_rag(NE), h_tab_pad(NE);
+    std::vector<uint16_t> h_ff(NE);
+
+    for (int e = 0; e < NE; ++e) {
+        const int nf = widths[e];
+        h_ff[(size_t) e] = (uint16_t) nf;
+        const size_t ue = (size_t) nf * up_row;
+        const size_t dre = (size_t) (nf / 32) * 17;
+        const size_t be = ue + (size_t) LT * dre;
+        ragged_blobs[(size_t) e].resize(be);
+        auto fill_mxfp4 = [&](uint8_t* p, size_t nblk) {
+            for (size_t b = 0; b < nblk; ++b) {
+                p[b * 17] = (uint8_t) exp_dist(rng);
+                for (int j = 0; j < 16; ++j) p[b * 17 + 1 + j] = (uint8_t) byte_dist(rng);
+            }
+        };
+        fill_mxfp4(ragged_blobs[(size_t) e].data(), (size_t) nf * (LT / 32));
+        fill_mxfp4(ragged_blobs[(size_t) e].data() + ue, (size_t) LT * (nf / 32));
+
+        padded_blobs[(size_t) e].assign(full_blob, 0);
+        std::memcpy(padded_blobs[(size_t) e].data(), ragged_blobs[(size_t) e].data(), ue);
+        for (int r = 0; r < LT; ++r)
+            std::memcpy(padded_blobs[(size_t) e].data() + full_up + (size_t) r * full_d_row,
+                        ragged_blobs[(size_t) e].data() + ue + (size_t) r * dre, dre);
+
+        d_ragged[(size_t) e] = dev(ragged_blobs[(size_t) e]);
+        d_padded[(size_t) e] = dev(padded_blobs[(size_t) e]);
+        h_tab_rag[(size_t) e] = (unsigned long long) d_ragged[(size_t) e];
+        h_tab_pad[(size_t) e] = (unsigned long long) d_padded[(size_t) e];
+    }
+
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
+
+    // 1. Verify mxfp4_expand_ragged (both in-place and out-of-place) byte-exact against padded_blobs.
+    {
+        std::vector<uint8_t*> d_in(NE), d_out(NE);
+        std::vector<RaggedExpand> h_exp_in, h_exp_out;
+        for (int e = 0; e < NE; ++e) {
+            if (widths[e] >= F_MAX) continue;
+            d_in[(size_t) e] = zeros<uint8_t>(full_blob);
+            cudaMemcpy(d_in[(size_t) e], ragged_blobs[(size_t) e].data(), ragged_blobs[(size_t) e].size(), cudaMemcpyHostToDevice);
+            d_out[(size_t) e] = zeros<uint8_t>(full_blob);
+            h_exp_in.push_back({d_in[(size_t) e], d_in[(size_t) e], widths[e]});
+            h_exp_out.push_back({d_ragged[(size_t) e], d_out[(size_t) e], widths[e]});
+        }
+        RaggedExpand* d_ei = dev(h_exp_in);
+        RaggedExpand* d_eo = dev(h_exp_out);
+        mxfp4_expand_ragged(d_ei, (int) h_exp_in.size(), F_MAX, LT, st);
+        mxfp4_expand_ragged(d_eo, (int) h_exp_out.size(), F_MAX, LT, st);
+        cudaStreamSynchronize(st);
+        bool ok_in = true, ok_out = true;
+        for (int e = 0; e < NE; ++e) {
+            if (widths[e] >= F_MAX) continue;
+            auto a = host(d_in[(size_t) e], full_blob);
+            auto b = host(d_out[(size_t) e], full_blob);
+            if (std::memcmp(a.data(), padded_blobs[(size_t) e].data(), full_blob) != 0) ok_in = false;
+            if (std::memcmp(b.data(), padded_blobs[(size_t) e].data(), full_blob) != 0) ok_out = false;
+            cudaFree(d_in[(size_t) e]);
+            cudaFree(d_out[(size_t) e]);
+        }
+        cudaFree(d_ei);
+        cudaFree(d_eo);
+        std::printf("mxfp4_expand_ragged: in-place %s, out-of-place %s\n", ok_in ? "exact" : "DIFF", ok_out ? "exact" : "DIFF");
+        expect(ok_in && ok_out, "mxfp4_expand_ragged: byte-exact match");
+    }
+
+    // 2. Verify ragged native_expert_grouped across rows = 1, 4, 16 vs uniform padded GPU and FP64 CPU ref.
+    std::normal_distribution<float> fdist(0.0f, 0.35f);
+    std::vector<float> h_x((size_t) 16 * LT);
+    for (float& v : h_x) v = fdist(rng);
+    std::vector<int32_t> h_ids_all((size_t) 16 * K);
+    for (int r = 0; r < 16; ++r) {
+        h_ids_all[(size_t) r * K + 0] = r % NE;
+        h_ids_all[(size_t) r * K + 1] = (r * 3 + 1) % NE;
+        h_ids_all[(size_t) r * K + 2] = (r * 5 + 2) % NE;
+        h_ids_all[(size_t) r * K + 3] = (r * 7 + 5) % NE;
+    }
+
+    unsigned long long* d_tab_r = dev(h_tab_rag);
+    unsigned long long* d_tab_p = dev(h_tab_pad);
+    uint16_t* d_ff_tab = dev(h_ff);
+    float* d_x = dev(h_x);
+    bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, F_MAX);
+    bk::native_expert_gateless(L, kClamp);
+    const size_t q8_bytes = (size_t) 16 * (size_t) (LT / 32) * 36;
+    void* d_xq = zeros<uint8_t>(q8_bytes);
+    void* d_scr = zeros<uint8_t>(bk::native_expert_scratch_bytes(L, 16 * K));
+    unsigned long long* d_ptr = zeros<unsigned long long>(16 * K);
+    uint16_t* d_gff = zeros<uint16_t>(16 * K);
+    int32_t* d_start = zeros<int32_t>(16 * K + 2);
+    int32_t* d_ng = zeros<int32_t>(1);
+    int32_t* d_dst = zeros<int32_t>(16 * K);
+    int32_t* d_tok = zeros<int32_t>(16 * K);
+    float* d_out_r = zeros<float>((size_t) 16 * K * LT);
+    float* d_out_p = zeros<float>((size_t) 16 * K * LT);
+
+    std::vector<float> row0_ref;
+    double max_pad_rel = 0.0, max_pad_abs = 0.0;
+    bool inv_ok = true;
+    for (int rows : {1, 4, 16}) {
+        const int pairs = rows * K;
+        std::vector<int32_t> h_ids(h_ids_all.begin(), h_ids_all.begin() + pairs);
+        int32_t* d_ids = dev(h_ids);
+        bk::native_quantize_q8_1(d_x, d_xq, LT, rows, st);
+
+        cudaMemsetAsync(d_out_r, 0, (size_t) pairs * LT * 4, st);
+        bk::moe_plan(d_ids, rows, K, NE, d_tab_r, d_ptr, d_start, d_ng, d_dst, d_tok, st, nullptr, nullptr, nullptr, d_ff_tab, d_gff);
+        bk::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, std::min(pairs, NE), pairs, d_xq, d_scr, d_out_r, st, 0, d_gff);
+
+        cudaMemsetAsync(d_out_p, 0, (size_t) pairs * LT * 4, st);
+        bk::moe_plan(d_ids, rows, K, NE, d_tab_p, d_ptr, d_start, d_ng, d_dst, d_tok, st);
+        bk::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, std::min(pairs, NE), pairs, d_xq, d_scr, d_out_p, st);
+        cudaStreamSynchronize(st);
+
+        auto hr = host(d_out_r, (size_t) pairs * LT);
+        auto hp = host(d_out_p, (size_t) pairs * LT);
+        for (size_t i = 0; i < hr.size(); ++i) {
+            const double diff = std::fabs((double) hr[i] - (double) hp[i]);
+            max_pad_abs = std::max(max_pad_abs, diff);
+            const double denom = std::max(1e-6, std::fabs((double) hp[i]));
+            max_pad_rel = std::max(max_pad_rel, diff / denom);
+        }
+        if (rows == 1) {
+            row0_ref = hr;
+        } else if (std::memcmp(row0_ref.data(), hr.data(), row0_ref.size() * sizeof(float)) != 0) {
+            inv_ok = false;
+        }
+        if (rows == 1) {
+            // Check against plain FP64 CPU reference for row 0 (dequantize weights, accumulate in double).
+            double sum_sq_err = 0.0, sum_sq_ref = 0.0;
+            std::vector<double> wrow, hvec;
+            for (int slot = 0; slot < K; ++slot) {
+                const int e = h_ids[(size_t) slot];
+                const int nf = widths[e];
+                const uint8_t* blob = ragged_blobs[(size_t) e].data();
+                hvec.resize((size_t) nf);
+                for (int r = 0; r < nf; ++r) {
+                    dequant_mxfp4_row(blob + (size_t) r * up_row, LT, wrow);
+                    double u = 0.0;
+                    for (int c = 0; c < LT; ++c) u += wrow[(size_t) c] * (double) h_x[(size_t) c];
+                    const double a = std::max((double) kClamp * std::tanh(u / (double) kClamp), 0.0);
+                    hvec[(size_t) r] = a * a;
+                }
+                const size_t ue = (size_t) nf * up_row;
+                const size_t dre = (size_t) (nf / 32) * 17;
+                for (int o = 0; o < LT; ++o) {
+                    dequant_mxfp4_row(blob + ue + (size_t) o * dre, nf, wrow);
+                    double acc = 0.0;
+                    for (int c = 0; c < nf; ++c) acc += wrow[(size_t) c] * hvec[(size_t) c];
+                    const double gval = (double) hr[(size_t) slot * LT + o];
+                    sum_sq_err += (gval - acc) * (gval - acc);
+                    sum_sq_ref += acc * acc;
+                }
+            }
+            const double rel_l2 = std::sqrt(sum_sq_err / std::max(sum_sq_ref, 1e-12));
+            std::printf("ragged MXFP4 vs FP64 CPU ref (rows=1): rel L2 %.3e\n", rel_l2);
+            expect(rel_l2 < 0.05, "ragged MXFP4 vs FP64 CPU ref");
+        }
+        cudaFree(d_ids);
+    }
+    std::printf("ragged MXFP4 vs zero-padded uniform GPU: max abs %.3e, max rel %.3e, window-width invariant %s\n",
+                max_pad_abs, max_pad_rel, inv_ok ? "yes" : "NO");
+    expect(max_pad_rel < 1e-6 && max_pad_abs < 1e-5, "ragged MXFP4 matches zero-padded uniform GPU");
+    expect(inv_ok, "ragged MXFP4 window-width invariant across rows=1,4,16");
+
+    for (int e = 0; e < NE; ++e) {
+        cudaFree(d_ragged[(size_t) e]);
+        cudaFree(d_padded[(size_t) e]);
+    }
+    for (void* p : {(void*) d_tab_r, (void*) d_tab_p, (void*) d_ff_tab, (void*) d_x, d_xq, d_scr, (void*) d_ptr,
+                    (void*) d_gff, (void*) d_start, (void*) d_ng, (void*) d_dst, (void*) d_tok, (void*) d_out_r,
+                    (void*) d_out_p})
+        cudaFree(p);
+    cudaStreamDestroy(st);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -806,6 +1019,7 @@ int main(int argc, char** argv) {
         test_topk_split();
         test_vision();
         test_head_screen();
+        test_ragged_mxfp4();
         if (do_bench) {
             decode_bench_detail::run_decode_grouped_bench();
             mma_peak_detail::run_mma_peak_bench();

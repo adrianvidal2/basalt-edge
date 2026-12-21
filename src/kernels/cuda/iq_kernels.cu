@@ -598,7 +598,14 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups) {
+                           int64_t grid_groups, const uint16_t* grp_ff) {
+    if (grp_ff != nullptr) {
+        const bool sm90 = sm90_usable((const void*) native_gu_stream_kernel<40, 2>);
+        const bool chain = sm90 && g_gu2 >= 2 && !g_grouped_v1 && !g_old_kernels && t_dependents;
+        native_expert_grouped_ragged_mxfp4(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, grp_ff, cap_groups,
+                                           cap_entries, x_q8_1, scratch, out, stream, grid_groups, chain);
+        return;
+    }
     if (exl3_family(L.gu_type)) {   // x_q8_1 holds the tokens' float rows (native_expert_act_rows)
         if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.relu2_cap > 0.0f) {
             basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no GELU gate, softcap or gateless form",

@@ -11,6 +11,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/direct_file.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -51,8 +52,11 @@ PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {
 
 PromptPath::~PromptPath() {
     free_all();
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
+    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, direct_copied_[0], direct_copied_[1]})
         if (e) cudaEventDestroy(e);
+    for (uint8_t* b : direct_buf_)
+        if (b) cudaFreeHost(b);
+    if (expand_h_) cudaFreeHost(expand_h_);
     if (io_h_) cudaFreeHost(io_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (copy_) cudaStreamDestroy(copy_);
@@ -126,11 +130,40 @@ bool PromptPath::init(std::string& err) {
         err = "cannot create the prompt's copy stream";
         return false;
     }
-    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_})
+    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_, &direct_copied_[0], &direct_copied_[1]})
         if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
             err = "cannot create the prompt's events";
             return false;
         }
+    if (m_.ragged_experts()) {
+        if (cudaHostAlloc((void**) &expand_h_, 2 * (size_t) m_.geo().n_expert * sizeof(RaggedExpand), cudaHostAllocDefault) !=
+            cudaSuccess) {
+            cudaGetLastError();
+            expand_h_ = nullptr;
+            err = "cannot pin the prompt's ragged expand table";
+            return false;
+        }
+    }
+    if (m_.tier() && m_.tier()->direct_file_io() && m_.tier()->spill().experts > 0) {
+        const uint64_t align = platform::DirectFile::alignment();
+        direct_stride_ = (m_.stage_slot() + align - 1) & ~(align - 1);
+        direct_chunk_ = (int) std::max<uint64_t>(1, (64ull << 20) / direct_stride_);
+        const size_t half_bytes = (size_t) direct_chunk_ * (size_t) direct_stride_;
+        for (int i = 0; i < 2; ++i) {
+            if (cudaHostAlloc((void**) &direct_buf_[i], half_bytes, cudaHostAllocDefault) != cudaSuccess) {
+                cudaGetLastError();
+                direct_buf_[i] = nullptr;
+                err = "cannot pin the prompt's O_DIRECT staging ring";
+                return false;
+            }
+        }
+        if (!direct_reads_.open(m_.flags().paths.front(), m_.fd(), err, /*mapped_elsewhere=*/false)) return false;
+        direct_list_.reserve((size_t) m_.geo().n_expert);
+        direct_blobs_.reserve((size_t) direct_chunk_);
+        basalt::log::info("basalt mistral5", "prompt path: O_DIRECT pinned ring (2 x %llu MiB, %d experts/chunk%s)",
+                          (unsigned long long) (half_bytes >> 20), direct_chunk_,
+                          direct_reads_.unbuffered() ? "" : ", buffered fallback");
+    }
     if (cudaHostAlloc((void**) &io_h_, (size_t) 2 * kMaxChunk * 4, cudaHostAllocDefault) != cudaSuccess) {
         io_h_ = nullptr;
         err = "cannot pin the prompt's staging";
@@ -207,6 +240,7 @@ cudaError_t PromptPath::alloc_all() {
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
+    expand_d_ = m_.ragged_experts() ? (RaggedExpand*) a(2 * (size_t) g.n_expert * sizeof(RaggedExpand)) : nullptr;
     blas_ws_ = a(kBlasWorkspace);
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
@@ -218,13 +252,19 @@ cudaError_t PromptPath::alloc_all() {
 
 void PromptPath::free_all() {
     // No transfer may outlive the scratch it uses, including the initial clear on an error path.
+    if (direct_reads_.is_open()) {
+        std::string rerr;
+        direct_reads_.wait(rerr);
+    }
     if (copy_) cudaStreamSynchronize(copy_);
+    direct_pending_[0] = direct_pending_[1] = false;
     for (void* p : bufs_.owned) cudaFree(p);
     bufs_.owned.clear();
     bufs_.base = nullptr;
     bufs_.left = 0;
     staging_ = nullptr;
     stage_n_ = 0;
+    expand_d_ = nullptr;
     *w_ = Work{};
     eb_ = ExpertBufs{};
     pass_streams_.clear();
@@ -262,11 +302,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         windows = true;
         return true;
     };
+    const auto ff_of = [&](int l, int e) { return m_.pack().experts[(size_t) l].n_ff_at(e, g.n_ff_exp); };
     const auto most_off = [&] {
         int most = 0;
         for (int l = 0; l < NL; ++l) {
             int n = 0;
-            for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
+            for (int e = 0; e < NE; ++e) n += (tier->locate(l, e).dev == nullptr || ff_of(l, e) < g.n_ff_exp);
             most = std::max(most, n);
         }
         return most;
@@ -377,52 +418,96 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     int reused = 0, ready = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
+    std::vector<RaggedExpand> save_exp;
     for (int l = 0; l < NL; ++l) {
         int k = 0, nb = 0, tail = stage_n_;
         const int occupied = l < 2 ? 0 : (int) ram_[(size_t) l - 2].size();
         for (int e = 0; e < NE; ++e) {
             const core::ExpertTier::Source src = tier->locate(l, e);
+            const int ff_e = ff_of(l, e);
+            const bool ragged = ff_e < g.n_ff_exp;
             const uint8_t* dev = src.dev;
             if (!dev) {
                 dev = tier->lent_copy(l, e, untouched);
-                if (dev) ++reused;
+                if (dev && !ragged) ++reused;
             }
-            if (!dev) {
-                Staged x{0, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
-                x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
-                if (!x.host) {   // a second card's home
-                    if (!src.peer || nb >= bounce_.n) {
-                        free_all();
-                        err = "expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place to copy from";
-                        return false;
+            if (!dev || ragged) {
+                if (dev && ragged) {
+                    Staged x{};
+                    x.k = k++;
+                    x.bytes = tier->blob_bytes(l, e);
+                    x.dev_src = dev;
+                    x.n_ff = ff_e;
+                    uint8_t* to = staging_ + ((size_t) (l & 1) * stage_n_ + x.k) * slot;
+                    dev = to;
+                    ram_[(size_t) l].push_back(x);
+                } else {
+                    const uint64_t eb = tier->blob_bytes(l, e);
+                    const uint8_t* pb = tier->pinned_blob(l, e);
+                    Staged x{};
+                    x.host = pb ? pb : tier->host_blob(l, e);
+                    x.bytes = eb;
+                    x.n_ff = ff_e;
+                    x.batch = pb != nullptr;
+                    if (!x.host) {
+                        if (src.peer) {   // a second card's home
+                            if (nb >= bounce_.n) {
+                                free_all();
+                                err = "expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place to copy from";
+                                return false;
+                            }
+                            x.peer = src.peer, x.card = tier->peer_card_index(l), x.bk = nb++;
+                        } else if (tier->direct_file_io()) {
+                            x.from_file = true;
+                            x.file_off = tier->blob_file_offset(l, e);
+                        } else {
+                            free_all();
+                            err = "expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place to copy from";
+                            return false;
+                        }
                     }
-                    x.peer = src.peer, x.card = tier->peer_card_index(l), x.bk = nb++;
-                }
-                // Layers 0 and 1 start at the front of each staging half. Store displaced
-                // copies for layers 2 and 3 at the back, clear of the first layer in that half.
-                const uint8_t* save = nullptr;
-                if (l < staged_layers && x.host && tail > occupied) {
-                    const uint8_t* src_ptr = tier->lent_copy(l, e, loan);
-                    const uintptr_t src_addr = (uintptr_t) src_ptr, begin = (uintptr_t) staging_;
-                    // The initial clear has already consumed any slot overlapping staging.
-                    if (src_ptr && (src_addr + x.bytes <= begin || src_addr >= begin + staging_bytes())) save = src_ptr;
-                }
-                x.k = save && l >= 2 ? --tail : k++;
-                uint8_t* to = staging_ + ((size_t) (l & 1) * stage_n_ + x.k) * slot;
-                dev = to;
-                if (save) {
-                    if (cudaMemcpyAsync(to, save, x.bytes, cudaMemcpyDeviceToDevice, copy_) != cudaSuccess) {
-                        free_all();
-                        err = "cannot stage a displaced expert";
-                        return false;
+                    // Layers 0 and 1 start at the front of each staging half. Store displaced
+                    // copies for layers 2 and 3 at the back, clear of the first layer in that half.
+                    const uint8_t* save = nullptr;
+                    if (l < staged_layers && (x.host || x.from_file) && tail > occupied) {
+                        const uint8_t* src_ptr = tier->lent_copy(l, e, loan);
+                        const uintptr_t src_addr = (uintptr_t) src_ptr, begin = (uintptr_t) staging_;
+                        // The initial clear has already consumed any slot overlapping staging.
+                        if (src_ptr && (src_addr + x.bytes <= begin || src_addr >= begin + staging_bytes())) save = src_ptr;
                     }
-                    x.ready = true;
-                    ++ready;
+                    x.k = save && l >= 2 ? --tail : k++;
+                    uint8_t* to = staging_ + ((size_t) (l & 1) * stage_n_ + x.k) * slot;
+                    dev = to;
+                    if (save) {
+                        if (ragged) {
+                            save_exp.push_back({save, to, ff_e});
+                        } else if (cudaMemcpyAsync(to, save, x.bytes, cudaMemcpyDeviceToDevice, copy_) != cudaSuccess) {
+                            free_all();
+                            err = "cannot stage a displaced expert";
+                            return false;
+                        }
+                        x.ready = true;
+                        ++ready;
+                    }
+                    ram_[(size_t) l].push_back(x);
                 }
-                ram_[(size_t) l].push_back(x);
             }
             up[(size_t) l * NE + e] = dev;
             dn[(size_t) l * NE + e] = dev + L.down_off;
+        }
+    }
+    if (!save_exp.empty()) {
+        const size_t cap = 2 * (size_t) NE;
+        for (size_t i0 = 0; i0 < save_exp.size(); i0 += cap) {
+            const size_t n = std::min(cap, save_exp.size() - i0);
+            std::copy(save_exp.begin() + (ptrdiff_t) i0, save_exp.begin() + (ptrdiff_t) (i0 + n), expand_h_);
+            cudaMemcpyAsync(expand_d_, expand_h_, n * sizeof(RaggedExpand), cudaMemcpyHostToDevice, copy_);
+            mxfp4_expand_ragged(expand_d_, (int) n, g.n_ff_exp, g.n_latent, copy_);
+            if (cudaStreamSynchronize(copy_) != cudaSuccess) {
+                free_all();
+                err = "cannot expand staged displaced experts";
+                return false;
+            }
         }
     }
     if (ready) {
@@ -495,7 +580,7 @@ void PromptPath::issue(int l, int rows) {
     // a layer's second-card homes are all on one card; where it reaches the main card they go card to card (below)
     int card = -1;
     for (const Staged& x : ram_[(size_t) l])
-        if (!x.host) {
+        if (x.peer) {
             card = x.card;
             break;
         }
@@ -505,7 +590,7 @@ void PromptPath::issue(int l, int rows) {
         cudaSetDevice(m_.tier()->peers()[(size_t) card]->device());
         cudaStreamWaitEvent(bounce_.st[(size_t) card], copied_[b], 0);
         for (const Staged& x : ram_[(size_t) l]) {
-            if (x.host) continue;
+            if (!x.peer) continue;
             batch_dst_.push_back(bounce_slot(b, x.bk));
             batch_src_.push_back(x.peer);
             batch_len_.push_back(x.bytes);
@@ -514,20 +599,43 @@ void PromptPath::issue(int l, int rows) {
         cudaEventRecord(bounce_.out[(size_t) card * 2 + b], bounce_.st[(size_t) card]);
         cudaSetDevice(m_.device());
     }
+    const Geometry& g = m_.geo();
+    const int NE = g.n_expert;
+    RaggedExpand* exp_h = expand_h_ ? expand_h_ + (size_t) b * NE : nullptr;
+    int n_exp = 0;
     const auto queue = [&](int half, const Staged& x) {
         batch_dst_.push_back(staging_ + ((size_t) half * stage_n_ + x.k) * slot);
         batch_src_.push_back(x.host);
         batch_len_.push_back(x.bytes);
     };
+    direct_list_.clear();
     for (Staged& x : ram_[(size_t) l]) {
+        uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
+        if (x.dev_src) {
+            if (exp_h) exp_h[n_exp++] = {x.dev_src, to, x.n_ff};
+            continue;
+        }
+        if (x.from_file) {
+            if (x.ready) x.ready = false;
+            else {
+                direct_list_.push_back(&x);
+                if (exp_h && x.n_ff < g.n_ff_exp) exp_h[n_exp++] = {to, to, x.n_ff};
+            }
+            continue;
+        }
+        if (x.peer) {
+            if (exp_h && x.n_ff < g.n_ff_exp) exp_h[n_exp++] = {to, to, x.n_ff};
+            continue;
+        }
         if (!x.host) continue;
         if (x.ready) {
             x.ready = false;
         } else if (x.batch) {
             queue(b, x);
+            if (exp_h && x.n_ff < g.n_ff_exp) exp_h[n_exp++] = {to, to, x.n_ff};
         } else {
-            uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
             cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+            if (exp_h && x.n_ff < g.n_ff_exp) exp_h[n_exp++] = {to, to, x.n_ff};
         }
     }
     // Both halves are free at the start of a pass. On wide chunks the dense blocks can
@@ -536,15 +644,47 @@ void PromptPath::issue(int l, int rows) {
         cudaStreamWaitEvent(copy_, done_[1], 0);
         for (Staged& x : ram_[1]) {
             if (batch_dst_.size() >= (size_t) stage_n_) break;
-            if (x.ready || !x.batch) continue;
+            if (x.ready || !x.batch || x.n_ff < g.n_ff_exp) continue;
             queue(1, x);
             x.ready = true;
         }
     }
     flush_copies(cudaMemcpyHostToDevice, copy_);   // before the wait below: they run while the second card's leg out is on its link
+    if (!direct_list_.empty()) {
+        auto start_chunk = [&](size_t c0, int p) {
+            if (direct_pending_[p]) {
+                cudaEventSynchronize(direct_copied_[p]);
+                direct_pending_[p] = false;
+            }
+            const size_t c1 = std::min(direct_list_.size(), c0 + (size_t) direct_chunk_);
+            direct_blobs_.clear();
+            for (size_t i = c0; i < c1; ++i) {
+                const Staged& sx = *direct_list_[i];
+                direct_blobs_.push_back({sx.file_off, sx.bytes, direct_buf_[p] + (i - c0) * (size_t) direct_stride_});
+            }
+            direct_reads_.start(direct_blobs_);
+        };
+        start_chunk(0, 0);
+        for (size_t c0 = 0, ci = 0; c0 < direct_list_.size(); c0 += (size_t) direct_chunk_, ++ci) {
+            const int p = (int) (ci & 1);
+            const size_t c1 = std::min(direct_list_.size(), c0 + (size_t) direct_chunk_);
+            std::string rerr;
+            if (!direct_reads_.wait(rerr)) throw std::runtime_error("mistral5 prompt O_DIRECT: " + rerr);
+            if (c1 < direct_list_.size()) start_chunk(c1, 1 - p);
+            for (size_t i = c0; i < c1; ++i) {
+                const Staged& sx = *direct_list_[i];
+                batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + sx.k) * slot);
+                batch_src_.push_back(direct_buf_[p] + (i - c0) * (size_t) direct_stride_);
+                batch_len_.push_back(sx.bytes);
+            }
+            flush_copies(cudaMemcpyHostToDevice, copy_);
+            cudaEventRecord(direct_copied_[p], copy_);
+            direct_pending_[p] = true;
+        }
+    }
     if (direct) {   // one hop: the second card's memory into the staging, on the main card's copy stream
         for (const Staged& x : ram_[(size_t) l]) {
-            if (x.host) continue;
+            if (!x.peer) continue;
             batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + x.k) * slot);
             batch_src_.push_back(x.peer);
             batch_len_.push_back(x.bytes);
@@ -553,12 +693,17 @@ void PromptPath::issue(int l, int rows) {
     } else if (card >= 0) {
         cudaStreamWaitEvent(copy_, bounce_.out[(size_t) card * 2 + b], 0);
         for (const Staged& x : ram_[(size_t) l]) {
-            if (x.host) continue;
+            if (!x.peer) continue;
             batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + x.k) * slot);
             batch_src_.push_back(bounce_slot(b, x.bk));
             batch_len_.push_back(x.bytes);
         }
         flush_copies(cudaMemcpyHostToDevice, copy_);
+    }
+    if (n_exp > 0) {
+        cudaMemcpyAsync(expand_d_ + (size_t) b * NE, exp_h, (size_t) n_exp * sizeof(RaggedExpand),
+                        cudaMemcpyHostToDevice, copy_);
+        mxfp4_expand_ragged(expand_d_ + (size_t) b * NE, n_exp, g.n_ff_exp, g.n_latent, copy_);
     }
     cudaEventRecord(copied_[b], copy_);
 }

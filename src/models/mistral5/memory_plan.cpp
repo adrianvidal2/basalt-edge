@@ -93,7 +93,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.longest = g.context_length;
     const int layers = (int) experts.size();
     p.experts_total = (int64_t) layers * g.n_expert;
-    for (const ExpertLayer& e : experts) p.experts_total_bytes += (uint64_t) g.n_expert * e.blob_bytes;
+    for (const ExpertLayer& e : experts) {
+        if (e.has_per_expert()) {
+            for (uint64_t b : e.expert_bytes) p.experts_total_bytes += b;
+        } else {
+            p.experts_total_bytes += (uint64_t) g.n_expert * e.blob_bytes;
+        }
+    }
     p.host.available = ask.host_available;
 
     model::CardMemory c;
@@ -150,13 +156,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "mistral5: " + d.missing + " is missing";
         return;
     }
-    if (req.vision) {
-        if (!g.vision) {
-            p.why = "mistral5: --vision: the pack has no image encoder";
-        } else {
-            p.host.pinned += ImageEncoder::staged_bytes(g);
-        }
-    }
+    if (req.vision && !g.vision) p.why = "mistral5: --vision: the pack has no image encoder";
     c.weights = d.bytes;
 
     const Sizing sz = size_start(g, kv, mtp, drafts, want, req.sessions, req.diag_tier_frozen);

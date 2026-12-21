@@ -980,4 +980,39 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
     check("gdp_gate_norm");
 }
 
+namespace {
+__global__ void __launch_bounds__(256) mxfp4_expand_ragged_kernel(const RaggedExpand* __restrict__ items,
+                                                                  int n_ff_full, int n_latent) {
+    const RaggedExpand it = items[blockIdx.x];
+    const int nf = it.n_ff;
+    if (nf >= n_ff_full) return;
+    const size_t up_row = (size_t) (n_latent / 32) * 17;
+    const size_t up_e = (size_t) nf * up_row;
+    const size_t up_full = (size_t) n_ff_full * up_row;
+    const size_t d_row_e = (size_t) (nf / 32) * 17;
+    const size_t d_row_full = (size_t) (n_ff_full / 32) * 17;
+    const uint8_t* src_dn = it.src + up_e;
+    uint8_t* dst_dn = it.dst + up_full;
+    const bool inplace = (it.src == it.dst);
+    // Walk down rows backwards so dst(r) > src(r') for all r' <= r when expanding in-place.
+    for (int r = n_latent - 1; r >= 0; --r) {
+        const uint8_t* sr = src_dn + (size_t) r * d_row_e;
+        uint8_t* dr = dst_dn + (size_t) r * d_row_full;
+        for (size_t i = threadIdx.x; i < d_row_full; i += 256)
+            dr[i] = i < d_row_e ? sr[i] : (uint8_t) 0;
+        if (inplace) __syncthreads();
+    }
+    if (!inplace) {
+        for (size_t i = threadIdx.x; i < up_e; i += 256) it.dst[i] = it.src[i];
+    }
+    for (size_t i = up_e + threadIdx.x; i < up_full; i += 256) it.dst[i] = 0;
+}
+}  // namespace
+
+void mxfp4_expand_ragged(const RaggedExpand* items, int n_items, int n_ff_full, int n_latent, void* stream) {
+    if (n_items <= 0) return;
+    mxfp4_expand_ragged_kernel<<<(unsigned) n_items, 256, 0, (cudaStream_t) stream>>>(items, n_ff_full, n_latent);
+    check("mxfp4_expand_ragged");
+}
+
 }  // namespace basalt::models::mistral5

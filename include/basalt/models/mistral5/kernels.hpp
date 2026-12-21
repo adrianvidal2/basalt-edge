@@ -305,4 +305,14 @@ void v_unfold2(const uint16_t* x, int gx, int gy, int w, uint16_t* out, void* st
 /// gelu (tanh form) of fp32 rows to BF16.
 void v_gelu_bf16(const float* x, int64_t count, uint16_t* out, void* stream);
 
+/// One ragged MXFP4 expert to expand into a full-width prefill staging slot (src == dst works in-place).
+struct RaggedExpand {
+    const uint8_t* src = nullptr;
+    uint8_t* dst = nullptr;
+    int n_ff = 0;
+};
+/// Expands each ragged gateless MXFP4 blob [up(n_ff, n_latent) | down(n_latent, n_ff)] into a zero-padded full-width
+/// blob [up(n_ff_full, n_latent) | down(n_latent, n_ff_full)] for W4A8 prefill GEMM. Safe when src == dst.
+void mxfp4_expand_ragged(const RaggedExpand* items, int n_items, int n_ff_full, int n_latent, void* stream);
+
 }  // namespace basalt::models::mistral5

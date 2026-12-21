@@ -37,6 +37,8 @@ public:
     bool off_card() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
+    /// Layer l's per-expert hidden width table (n_expert uint16_t entries) when v8 ragged is active, else null.
+    const uint16_t* ff_tab(int l) const;
 
     /// The off-card tier's choice log doubles as the window router's output, rows * k IDs per layer.
     int32_t* choices(int l) const;

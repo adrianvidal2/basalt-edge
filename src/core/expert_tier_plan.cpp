@@ -803,6 +803,20 @@ void ExpertTier::report(const char* tag) const {
     if (reads_.is_open())
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
+    if (direct_ram_cache_) {
+        basalt::log::info(s_.area.c_str(),
+                          "TIER %s: adaptive DDR5 cache (O_DIRECT): %lld RAM hits, %lld SSD reads (%lld admitted, %lld scratch)",
+                          tag, (long long) direct_ram_hits_, (long long) direct_ssd_reads_, (long long) direct_admits_,
+                          (long long) (direct_ssd_reads_ - direct_admits_));
+        if (!direct_ssd_layer_.empty()) {
+            std::string ls;
+            for (size_t l = 0; l < direct_ssd_layer_.size(); ++l) {
+                if (l > 0) ls.push_back(' ');
+                ls += std::to_string(direct_ssd_layer_[l]);
+            }
+            basalt::log::info(s_.area.c_str(), "TIER %s: SSD reads by layer: %s", tag, ls.c_str());
+        }
+    }
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
         for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))

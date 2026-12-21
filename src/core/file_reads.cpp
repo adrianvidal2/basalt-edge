@@ -11,8 +11,8 @@
 namespace basalt::core {
 namespace {
 
-constexpr uint32_t kPiece = 1u << 20;    // one unbuffered read
-constexpr int kDepth = 32;               // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
+constexpr uint32_t kPiece = 512u << 10;  // 512 KiB unbuffered read: higher NVMe QD on few-miss decode layers
+constexpr int kDepth = 64;               // pieces in flight: saturates PCIe 4.0/5.0 NVMe controllers via io_uring
 constexpr int kReaders = 8;              // threads issuing the reads
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
 constexpr size_t kStage = kPiece + kAlign;   // a piece and the alignment its ends round out to

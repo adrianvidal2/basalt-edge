@@ -99,6 +99,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.ids = (int32_t*) a((size_t) P * 4);
     w.exq = a(q8_bytes(R, g.n_latent));
     w.ex_ptr = (unsigned long long*) a((size_t) P * 8);
+    w.ex_ff = (uint16_t*) a((size_t) P * sizeof(uint16_t));
     w.ex_start = (int32_t*) a((size_t) (P + 2) * 4);
     w.ex_ng = (int32_t*) a(4);
     w.ex_dst = (int32_t*) a((size_t) P * 4);

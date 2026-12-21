@@ -52,6 +52,9 @@ tokens-file.doc_in = "tokens"
 ple-io.flag = {value = "direct|ram", type = "string", default = "direct", models = ["qwen4exp", "deepseek41", "hy4flash"]}
 ple-io.help = "n-gram table reads. direct (default): 4 KiB SSD\nreads, the table stays out of the engine's memory; ram: mmap with the whole table locked in RAM at start"
 ple-io.doc = {type = "`direct`, `ram`", default = "`direct`", text = "Qwen4-35B-A3B, DeepSeek and Hy4-flash (the models with an n-gram table). `direct`: rows are read from the SSD in 4 KiB reads, so the table takes no RAM of its own; `ram`: the whole table is locked in RAM at start (in transparent huge pages where the system gives them), which reads its rows faster and takes the RAM. A rotational disk needs `ram`. On Linux the GPU driver holds the lock, so the process's locked-memory limit (`ulimit -l`, systemd `LimitMEMLOCK`) does not cap it."}
+expert-io.flag = {value = "auto|direct|mmap", type = "choice", choices = ["auto", "direct", "mmap"], default = "auto", error = "--expert-io: auto, direct or mmap", models = ["mistral5"]}
+expert-io.help = "spilled expert reads from disk. auto (default): direct when experts\nspill to disk; direct: unbuffered O_DIRECT reads (0 page-cache growth);\nmmap: legacy memory-mapped reads"
+expert-io.doc = {type = "`auto`, `direct`, `mmap`", default = "`auto`", text = "Mistral 5 Nano. How experts spilled to the file are read. `auto` uses `direct` whenever experts remain in the file; `direct` streams cold experts through unbuffered `O_DIRECT` scratch buffers without growing the OS page cache or evicting pinned RAM experts; `mmap` uses the memory-mapped file view."}
 ple-row-cache.flag = {value = "N", type = "i64", default = 1048576, models = ["qwen4exp"]}
 ple-row-cache.help = "bounded cache of fetched rows, 90 B each (default {default}; 0 = off)"
 ple-row-cache.doc = {type = "rows", default = "1048576 (`0` = off)", text = "Qwen4-35B-A3B. Bounded cache of fetched n-gram rows, 90 bytes each."}

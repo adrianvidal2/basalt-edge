@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "basalt/core/file_reads.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
 namespace basalt::kernels {
@@ -154,13 +155,17 @@ private:
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;
     struct Staged {
-        int k;
-        const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
-        uint64_t bytes;
+        int k = 0;
+        const uint8_t* host = nullptr;   // null: homed on a second card (peer), GPU compact (dev_src), or streamed from file (from_file)
+        uint64_t bytes = 0;
         const uint8_t* peer = nullptr;
-        int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
-        bool ready = false;       // already staged for the next use of this layer
-        bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
+        const uint8_t* dev_src = nullptr; // compact GPU-resident ragged expert expanded into staging_
+        int card = -1, bk = -1;          // its second card (ExpertTier::peers) and slot in the bounce
+        int n_ff = 0;                    // expert hidden width (when < g.n_ff_exp, expanded to full width in staging_)
+        bool ready = false;              // already staged for the next use of this layer
+        bool batch = false;              // `host` is page-locked memory: copied in with the layer's others in one batched call
+        bool from_file = false;          // streamed via O_DIRECT pinned ring (0 page-cache growth)
+        uint64_t file_off = 0;
     };
     // A second card's homes have no RAM place: each crosses to page-locked memory on that card's own link, then to the
     // staging on the main card's, as the RAM tier's do (no peer access between the cards; cudaMemcpyPeer through the
@@ -187,6 +192,17 @@ private:
     bool batch_ok_[3] = {true, true, true};          // [0 out to the bounce, 1 in to the staging, 2 card to card] the runtime took a batched copy
     std::vector<char> direct_;                       // [second card] its experts go card to card: each card reaches the other
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
+    // O_DIRECT double-buffered CUDA-pinned ring for streaming spilled file experts without touching the OS page cache.
+    core::FileReads direct_reads_;
+    uint8_t* direct_buf_[2] = {};
+    cudaEvent_t direct_copied_[2] = {};
+    bool direct_pending_[2] = {};
+    uint64_t direct_stride_ = 0;
+    int direct_chunk_ = 0;
+    std::vector<const Staged*> direct_list_;
+    std::vector<core::FileReads::Blob> direct_blobs_;
+    RaggedExpand* expand_h_ = nullptr;   // pinned [2][n_expert]
+    RaggedExpand* expand_d_ = nullptr;   // device [2][n_expert]
 };
 
 }  // namespace basalt::models::mistral5

@@ -50,6 +50,7 @@ struct Work {
     int32_t* ids = nullptr;
     void* exq = nullptr;
     unsigned long long* ex_ptr = nullptr;
+    uint16_t* ex_ff = nullptr;
     int32_t *ex_start = nullptr, *ex_ng = nullptr, *ex_dst = nullptr, *ex_tok = nullptr;
     void* ex_scr = nullptr;
     float* scores = nullptr;                                    // score_cap floats: a pass's rows of scores
@@ -179,6 +180,8 @@ public:
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
+    void images_done() override { m_.encoder().release(); }
+    void between_requests() override { m_.encoder().release(); }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
                                      const model::PrefillCallbacks&) override;
 

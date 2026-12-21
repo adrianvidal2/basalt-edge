@@ -45,9 +45,15 @@ public:
     ImageEncoder(const ImageEncoder&) = delete;
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
-    /// Stages the pack's v.* tensors (read from `fd`).
+    /// Validates the pack's v.* tensors and records their file locations without allocating host RAM; the weights are
+    /// loaded on demand when encode()/run() is called and freed by release().
+    bool prepare(const Pack& pack, int fd, std::string& err);
+    /// Validates and immediately stages the pack's v.* tensors into host RAM (read from `fd`).
     bool stage(const Pack& pack, int fd, std::string& err);
+    /// Releases staged host weights (if lazy) and advises the OS to drop the vision file pages from the page cache.
+    void release();
     bool staged() const { return impl_ != nullptr; }
+    bool resident() const;
     uint64_t weights_bytes() const;
     /// The page-locked bytes `stage` takes for this geometry.
     static uint64_t staged_bytes(const Geometry& g);

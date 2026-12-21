@@ -8,7 +8,7 @@ Works directly from an existing Mistral 5 .basalt pack (no safetensors download 
     32-blocks, sorts them by mean w2 UE8M0 scale exponent before re-packing w2 so dynamic range
     loss is minimized while keeping the permutation algebraically exact.
   * Supports two compaction modes:
-      - lossless     : strips strictly dead (+-0.0) neurons only (rounded to --quantum, default 128).
+      - lossless     : strips strictly dead (+-0.0) neurons only (rounded to --quantum, default 256 for 4096 B O_DIRECT alignment).
       - compact-32g  : additionally prunes lowest-energy ReLU^2 neurons (||w2[:,i]||_2 * ||w1[i,:]||_2^2)
                        weighted by routing priority from data/profiles/mistral5-72x512.prof to hit
                        --target-experts-gib (default 22.5 GiB).
@@ -230,7 +230,7 @@ def compact_expert_blob(
     n_ff: int,
     n_latent: int,
     keep_mask: np.ndarray,
-    quantum: int = 128,
+    quantum: int = 256,
 ) -> tuple[bytes, int]:
     """Compact one expert blob keeping neurons where keep_mask is True, rounded up to `quantum`.
 
@@ -449,7 +449,7 @@ def compact_pack(
     *,
     scan_only: bool = False,
     mode: str = "lossless",
-    quantum: int = 128,
+    quantum: int = 256,
     target_experts_gib: float = 22.5,
     profile_path: str | None = None,
     workers: int = 8,
@@ -497,6 +497,7 @@ def compact_pack(
             total += int(ff.sum()) * bytes_per_neuron
         return total
 
+    proj_256 = projected_bytes(256)
     proj_128 = projected_bytes(128)
     proj_32 = projected_bytes(32)
 
@@ -506,7 +507,8 @@ def compact_pack(
     print(f"  Total neurons : {tot_neurons:,}  live: {tot_live:,} ({100*tot_live/tot_neurons:.2f}%), "
           f"dead: {tot_dead:,} ({100*tot_dead/tot_neurons:.2f}%)")
     print(f"    breakdown   : w1-dead={tot_w1_dead:,}, w2-dead={tot_w2_dead:,}, both-dead={tot_both_dead:,}")
-    print(f"  Experts bytes : orig {orig_exp_bytes / (1<<30):.2f} GiB -> lossless(q=128) {proj_128 / (1<<30):.2f} GiB "
+    print(f"  Experts bytes : orig {orig_exp_bytes / (1<<30):.2f} GiB -> lossless(q=256, 4K-aligned) {proj_256 / (1<<30):.2f} GiB "
+          f"(-{100*(1-proj_256/orig_exp_bytes):.2f}%), lossless(q=128) {proj_128 / (1<<30):.2f} GiB "
           f"(-{100*(1-proj_128/orig_exp_bytes):.2f}%), lossless(q=32) {proj_32 / (1<<30):.2f} GiB "
           f"(-{100*(1-proj_32/orig_exp_bytes):.2f}%)")
     print("  Per-layer summary (layer | live% | min_live | med_live | max_live | orig GiB -> q=128 GiB):")
@@ -527,6 +529,7 @@ def compact_pack(
         "pos_zero_nibbles": tot_pos0,
         "neg_zero_nibbles": tot_neg0,
         "orig_exp_bytes": orig_exp_bytes,
+        "proj_256_bytes": proj_256,
         "proj_128_bytes": proj_128,
         "proj_32_bytes": proj_32,
     }
@@ -634,7 +637,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-o", "--output", help="Output compacted .basalt pack")
     ap.add_argument("--scan-only", action="store_true", help="Only scan dead neurons and report savings")
     ap.add_argument("--mode", choices=("lossless", "compact-32g"), default="lossless")
-    ap.add_argument("--quantum", type=int, default=128, help="Neuron width alignment multiple (multiple of 32, default 128)")
+    ap.add_argument("--quantum", type=int, default=256,
+                    help="Neuron width alignment multiple (multiple of 32; default 256 gives 100%% 4096 B O_DIRECT zero-copy)")
     ap.add_argument("--target-experts-gib", type=float, default=22.5, help="Target experts GiB for compact-32g mode")
     ap.add_argument("--profile", help="Path to expert profile (.prof) for compact-32g routing weighting")
     ap.add_argument("--workers", type=int, default=min(12, os.cpu_count() or 4))

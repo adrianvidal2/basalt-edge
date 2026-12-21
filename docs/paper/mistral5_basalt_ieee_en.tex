@@ -1,0 +1,725 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{microtype}
+\usepackage{balance}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,shapes.geometric}
+\usepackage{pgfplots}
+\usepgfplotslibrary{groupplots}
+\pgfplotsset{compat=1.18}
+
+% Clean, print-friendly academic palette
+\definecolor{ieeeBlue}{HTML}{1B4F72}
+\definecolor{ieeeCyan}{HTML}{2E86C1}
+\definecolor{ieeeGreen}{HTML}{1E8449}
+\definecolor{ieeeOrange}{HTML}{D35400}
+\definecolor{ieeeRed}{HTML}{A93226}
+\definecolor{ieeeGray}{HTML}{566573}
+\definecolor{ieeePurple}{HTML}{6C3483}
+\definecolor{softBlue}{HTML}{EBF5FB}
+\definecolor{softGreen}{HTML}{EAFAF1}
+\definecolor{softOrange}{HTML}{FEF5E7}
+\definecolor{softGray}{HTML}{F4F6F7}
+
+\begin{document}
+
+\title{95B MoE Inference on Laptops via \texttt{O\_DIRECT}, Global Exclusive Caching, and 4K-Aligned MXFP4}
+
+\author{
+\IEEEauthorblockN{Adri\'an Vidal Lorenzo}
+\IEEEauthorblockA{\textit{Studio Project -- Local Large Language Model Inference (\texttt{basalt-edge})}\\
+NVIDIA RTX 5070 Ti Laptop (12\,GB GDDR7) $\cdot$ Intel Core Ultra 7 255HX $\cdot$ 32\,GB DDR5 $\cdot$ NVMe PCIe 4.0\\
+December 2026}
+}
+
+\maketitle
+
+\begin{abstract}
+Running a 95-billion-parameter Mixture-of-Experts (MoE) model such as Mistral 5 Nano ($55.15$\,GiB in MXFP4) locally on a laptop with 12\,GB of VRAM and 32\,GB of RAM looks feasible on paper, yet stalls quickly under real memory, scheduling, and storage constraints. Building on the \texttt{Basalt} engine for NVIDIA Blackwell (\texttt{sm\_120}), we resolve this bottleneck chain across four cumulative, 100\% lossless engineering milestones (\texttt{edge-v0.1.0} through \texttt{edge-v0.4.1}): (i)~unbuffered \texttt{O\_DIRECT} streaming over \texttt{io\_uring} with double buffering, on-demand Pixtral vision staging ($+3.11$\,GiB RAM reclaimed at rest), and native ragged MXFP4 (\texttt{v8}) execution across CPU and GPU; (ii)~adaptive VRAM promotion for the speculative MTP layer (\texttt{L28}), elastic VRAM slots (\texttt{ext\_}: $60 \rightarrow 65$ per layer), and a \textbf{global shared DDR5 LRU pool} spanning \texttt{L00}--\texttt{L27} with live L1/L2 exclusivity ($-22.3\%$ SSD reads); (iii)~batched \texttt{submit\_batch}, \texttt{IORING\_SETUP\_COOP\_TASKRUN}, per-expert CQE streaming, and a \textbf{4096\,B page-alignment audit} showing that a 128-neuron \texttt{v8} quantum misaligns $57.4\%$ of experts ($16$ full layers shifted by $+2048$\,B), whereas \texttt{-{}-quantum 256} ($256 \times 816 = 51 \times 4096$\,B) restores $100.0\%$ NVMe zero-copy; and (iv)~extended 5-draft MTP speculation (\texttt{-{}-spec 6}, $+6.5\%$ on \texttt{conv}, $-7.4\%$ SSD reads in steady state). At 64K context (INT8 KV), decode climbs from $6.25$--$7.75$\,tok/s to \textbf{$35.8$--$43.9$\,tok/s on chat (\texttt{conv}), $48.3$--$57.7$\,tok/s on prose (\texttt{prose}), and $81.6$--$103.5$\,tok/s on structured code/JSON (\texttt{struct}, up to $16.4\times$)}, with \textbf{$716$\,tok/s on 16K prefill} and $41.8$--$46.1$\,tok/s (peaks at $57$\,tok/s) in live interactive chat, matching BF16 quality (median $\text{KLD}=0.000051$, $98.03$--$98.25\%$ Top-1). We also document four instructive negative boundaries defining the real lossless ceiling: uncalibrated static pruning to $20.5$\,GiB ($+43.8\%$ PPL), concurrent PCIe+CPU DDR5 offloading ($-6.9\%$ to $-10.6\%$), aggressive \texttt{ext\_} VRAM expansion ($65 \rightarrow 67$), and CUDA-Graph speculative cross-layer NVMe prefetching ($76.7\%$ precision, yet only $0.1\%$ landed in time).
+\end{abstract}
+
+\begin{IEEEkeywords}
+Mixture-of-Experts, MXFP4, local inference, \texttt{O\_DIRECT}, \texttt{io\_uring}, 4K zero-copy alignment, ragged execution, NVIDIA Blackwell, KL divergence.
+\end{IEEEkeywords}
+
+% ==============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Sparse Mixture-of-Experts (MoE) architectures~\cite{fedus2022switch,jiang2024mixtral} have transformed what can run outside a datacenter by decoupling total parameter count from per-token arithmetic cost. Mistral 5 Nano (\textit{NemoChonk-Nano-95B-A7B}) pushes this design to fine granularity: 95B parameters spread across 29 MoE layers with 512 experts per layer ($14,848$ experts in total), activating only $k=16$ experts per token inside a 768-dimensional latent space with gateless $\text{ReLU}^2$ MLPs and Multi-Token Prediction (MTP-3) speculative decoding~\cite{gloeckle2024mtp,leviathan2023fast}.
+
+On a consumer laptop, however, the real ceiling is not raw compute---it is the memory and storage hierarchy. In native OCP MXFP4~\cite{ocp2023mx}, the official model pack occupies $55.15$\,GiB ($46.22$\,GiB in MoE experts, $4.28$\,GiB in MXFP8 dense layers, $1.50$\,GiB in embeddings, and $3.11$\,GiB in the Pixtral vision encoder). With 12\,GB of VRAM and 32\,GB of host RAM, roughly $70\%$ of the experts must stay on NVMe storage. Prior offloading literature has explored GPU LRU caching~\cite{eliseev2023fast}, activation-aware expert scheduling~\cite{xue2024moeinfinity}, three-tier GPU/CPU/disk batch throughput~\cite{sheng2023flexgen}, and the trade-off between CPU expert compute and PCIe transfer to GPU~\cite{kamahori2024fiddler}. Yet when a model overflows host RAM as well and must serve interactive low-latency sessions at 64K context with speculative decoding, OS page-cache behavior, CUDA concurrency rules, and NVMe block alignment become first-order bottlenecks rarely exposed on high-RAM servers.
+
+Auditing upstream \texttt{Basalt}~\cite{basalt2026} (commit \texttt{386cf02cf}) under this partial-NVMe regime revealed four compounding bottlenecks:
+\begin{enumerate}
+    \item \textbf{Page-cache thrashing and double reads:} Accessing disk-resident experts through \texttt{mmap} triggered synchronous major page faults ($\text{QD}=1$) while the GPU spun on \texttt{MoeBell}, flooded the Linux page cache against CUDA-pinned memory until \texttt{kswapd} pushed pages to swap, and re-read cold experts from NVMe at window end. During long prefill, pageable \texttt{mmap} sources forced synchronous host staging inside CUDA.
+    \item \textbf{Static DDR5 residency and rigid per-layer quotas:} A static DDR5 tier prevented the $\sim$350 SSD-resident experts from ever promoting to VRAM (capping \texttt{struct} VRAM hit rate at $32.9\%$). Even after adding static per-layer water-filling weights, domain shifts between prose and structured code moved routing entropy toward deeper layers (\texttt{L21}--\texttt{L25}).
+    \item \textbf{Underutilized VRAM and idle vision RAM:} Enabling \texttt{-{}-vision} locked $3.11$\,GiB of RAM during text-only sessions; the MTP drafter layer (\texttt{L28}) lacked adaptive promotion; and idle KV headroom left 5 VRAM slots per layer unused during decode.
+    \item \textbf{Hidden 4K page misalignment in ragged \texttt{v8} packs:} Although stripping dead neurons at \texttt{-{}-quantum 128} saved $0.76$\,GiB, auditing the binary \texttt{.basalt} offsets revealed it broke the $4096$\,B \texttt{O\_DIRECT} zero-copy contract on $57.4\%$ of all experts ($16$ full layers shifted by $+2048$\,B), causing heavy CPU staging \texttt{memcpy} traffic and 4\,KiB NAND page read amplification.
+\end{enumerate}
+
+This paper presents our complete architecture, block-by-block controlled progression (\texttt{edge-v0.1.0} $\rightarrow$ \texttt{edge-v0.4.1}) in our fork \texttt{basalt-edge}, and empirical evaluation---including four cleanly falsified negative hypotheses (uncalibrated static pruning to $20.5$\,GiB, concurrent PCIe+CPU DDR5 offloading, aggressive 67-slot \texttt{ext\_} expansion, and speculative cross-layer NVMe prefetching).
+
+% ==============================================================================
+\section{Mistral 5 Nano Geometry, MXFP4, and Related Work}
+\label{sec:background}
+
+\subsection{Latent-Space MoE Blocks and OCP MXFP4}
+
+In each of Mistral 5 Nano's 29 MoE layers, the hidden state $x \in \mathbb{R}^{d_{\text{model}}}$ is projected to a latent vector $z = W_{\text{lat\_down}} x \in \mathbb{R}^{768}$ while the router selects the top $k=16$ experts out of $512$. Each expert $(l,e)$ computes a gateless clamped $\text{ReLU}^2$ MLP:
+\begin{equation}
+\label{eq:expert_fn}
+    y_{l,e}(z) = W_2^{(l,e)} \cdot \min\!\Big(\max\!\big(W_1^{(l,e)} z,\; 0\big)^2,\; c_{\text{clamp}}\Big),
+\end{equation}
+with $W_1^{(l,e)} \in \mathbb{R}^{F_{l,e} \times 768}$, $W_2^{(l,e)} \in \mathbb{R}^{768 \times F_{l,e}}$, and nominal width $F_{\max}=4096$. Without a multiplicative gate matrix, neuron $i$ depends exclusively on row $i$ of $W_1$ and column $i$ of $W_2$. Because $\text{ReLU}^2(0)=0$, removing any neuron whose $W_1$ row or $W_2$ column is identically zero is algebraically exact, and zero-padding back to $F_{\max}$ leaves $y_{l,e}(z)$ bit-equivalent.
+
+The \texttt{ggml} MXFP4 format (type 39) follows OCP Microscaling~\cite{ocp2023mx}: 32 consecutive weights pack into 17 bytes consisting of one unsigned \texttt{UE8M0} shared exponent ($e \in [0,254]$) and 16 bytes carrying 32 4-bit \texttt{E2M1} nibbles. Each nibble $q$ encodes sign in bit 3 ($s=(q\gg 3)\mathbin{\&}1$) and magnitude in bits $0..2$ ($m=q\mathbin{\&}\texttt{0x7}$) over:
+\begin{equation}
+\label{eq:codebook}
+    \mathcal{C}_{\text{E2M1}} = \{0.0,\; 0.5,\; 1.0,\; 1.5,\; 2.0,\; 3.0,\; 4.0,\; 6.0\},
+\end{equation}
+dequantizing weight $j$ as:
+\begin{equation}
+\label{eq:dequant}
+    w_j = (-1)^{s_j} \cdot \mathcal{C}_{\text{E2M1}}[m_j] \cdot 2^{e - 127}.
+\end{equation}
+Two subtleties matter in practice: zero has two valid encodings---\texttt{0x0} ($+0.0$) and \texttt{0x8} ($-0.0$)---requiring $(q\mathbin{\&}\texttt{0x7})=0$ for detection, and $e=0$ represents the subnormal scale $2^{-127}$ rather than zero.
+
+\subsection{Positioning in MoE Systems Literature}
+
+Early MoE offloading engines such as Eliseev \& Mazur~\cite{eliseev2023fast} and MoE-Infinity~\cite{xue2024moeinfinity} demonstrated that temporal expert locality hides much of the RAM-to-VRAM latency under LRU or activation-guided caching, but assume all experts fit in host DRAM. FlexGen~\cite{sheng2023flexgen} extends offloading to NVMe disks, targeting huge-batch throughput at latencies incompatible with interactive chat. On CPU-GPU orchestration, Fiddler~\cite{kamahori2024fiddler} observed that at small decode batch sizes, computing RAM-resident experts directly on the CPU often beats shipping their weights across PCIe to the GPU; our \texttt{exp/pcie-cpu-hybrid} study extends that insight to simultaneous execution on a laptop with a shared DDR5 controller, showing how concurrent PCIe DMA steals bandwidth directly from AVX-VNNI workers. Finally, pairing Linux \texttt{io\_uring}~\cite{axboe2019iouring} and \texttt{O\_DIRECT} with exact 4\,KiB compaction alignment links model compression directly to modern NVMe flash translation layer (FTL) geometry.
+
+% ==============================================================================
+\section{System Architecture and Block-by-Block Design}
+\label{sec:arch}
+
+Fig.~\ref{fig:arch} illustrates the final three-tier memory hierarchy in \texttt{basalt-edge} (\texttt{edge-v0.4.1}). Every optimization was developed on an isolated branch and merged into \texttt{edge-direct} only after passing unit tests, lossless BF16 quality verification, and controlled A/B benchmarks.
+
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    font=\footnotesize,
+    node distance=0.5cm and 0.6cm,
+    box/.style={rectangle, draw, rounded corners=3pt, align=center, inner sep=6pt},
+    tier0/.style={box, fill=softBlue, draw=ieeeBlue, line width=0.9pt, minimum width=16.0cm},
+    tier1/.style={box, fill=softGreen, draw=ieeeGreen, line width=0.9pt, minimum width=16.0cm},
+    tier2/.style={box, fill=softOrange, draw=ieeeOrange, line width=0.9pt, minimum width=16.0cm},
+    aux/.style={box, fill=softGray, draw=ieeeGray, line width=0.8pt, minimum width=7.5cm},
+    arr/.style={-{Stealth[length=2.4mm]}, line width=0.9pt, draw=ieeeBlue},
+    darr/.style={-{Stealth[length=2.4mm]}, line width=0.8pt, dashed, draw=ieeeGray}
+]
+    \node[tier0] (t0) {
+        \textbf{\color{ieeeBlue}TIER 0 -- GDDR7 VRAM L1 (RTX 5070 Ti Laptop, 12\,GB, 672\,GB/s, up to 110\,W Dynamic Boost)}\\[4pt]
+        \begin{tabular}{@{}c@{\hspace{8pt}}c@{\hspace{8pt}}c@{}}
+            \fcolorbox{ieeeBlue}{white}{\parbox[c][1.02cm]{4.6cm}{\centering\scriptsize \textbf{Dense Weights + INT8 KV (64K)}\\4.28\,GiB MXFP8 + 614\,MiB KV\\Elastic \texttt{ext\_} slots ($60\rightarrow 65$/layer)}} &
+            \fcolorbox{ieeeBlue}{white}{\parbox[c][1.02cm]{5.2cm}{\centering\scriptsize \textbf{\texttt{SlotClass} v8 Arena + Adaptive MTP}\\5.33\,GiB MXFP4 (65/512 exp/layer)\\\texttt{iq\_ragged\_mxfp4.cu} + \texttt{L28} ($80.4$--$81.6\%$ hit)}} &
+            \fcolorbox{ieeeBlue}{white}{\parbox[c][1.02cm]{4.9cm}{\centering\scriptsize \textbf{\texttt{W4A8} Tensor Core Prefill}\\Elastic \texttt{lend$\rightarrow$reclaim} cycle\\\texttt{mxfp4\_expand\_ragged} in-place ($0$\,B extra)}}
+        \end{tabular}
+    };
+
+    \node[tier1, below=0.62cm of t0] (t1) {
+        \textbf{\color{ieeeGreen}TIER 1 -- Pinned DDR5 Host RAM L2 Exclusive (32\,GB total, Global LRU Pool \texttt{L00}--\texttt{L27}, 14--15\,GiB)}\\[4pt]
+        \begin{tabular}{@{}c@{\hspace{8pt}}c@{\hspace{8pt}}c@{}}
+            \fcolorbox{ieeeGreen}{white}{\parbox[c][1.02cm]{5.0cm}{\centering\scriptsize \textbf{Global Shared LRU Pool}\\$\sim$4,300 slots (\texttt{min=48}/layer)\\\texttt{L00}--\texttt{L05}: 300--386 $\cdot$ \texttt{L15}--\texttt{L25}: 36--120}} &
+            \fcolorbox{ieeeGreen}{white}{\parbox[c][1.02cm]{5.0cm}{\centering\scriptsize \textbf{CPU \texttt{ExpertPool} (14 Workers)}\\AVX2 + AVX-VNNI (\texttt{ExpertJobMulti::fmt})\\63.7--65.0\,GB/s $\cdot$ CQE-streamed waves}} &
+            \fcolorbox{ieeeGreen}{white}{\parbox[c][1.02cm]{4.7cm}{\centering\scriptsize \textbf{Live L1/L2 Exclusivity}\\Stamp 0 on VRAM promotion\\\texttt{ram\_dma\_ref\_} + \texttt{forget\_use()} warmup}}
+        \end{tabular}
+    };
+
+    \node[tier2, below=0.62cm of t1] (t2) {
+        \textbf{\color{ieeeOrange}TIER 2 -- NVMe PCIe 4.0 x4 via \texttt{O\_DIRECT} + \texttt{io\_uring} (\texttt{FIXED\_FILE}, \texttt{COOP\_TASKRUN}, \texttt{submit\_batch}, $\text{QD}=64$)}\\[4pt]
+        \begin{tabular}{@{}c@{\hspace{8pt}}c@{}}
+            \fcolorbox{ieeeOrange}{white}{\parbox[c][1.02cm]{7.4cm}{\centering\scriptsize \textbf{Decode (\texttt{TierExperts}): 4K Zero-Copy CQE Streaming}\\$100\%$ 4096\,B-aligned direct landing ($0$ \texttt{memcpy})\\Each finished blob wakes CPU pool in parallel (\texttt{wait\_ready})}} &
+            \fcolorbox{ieeeOrange}{white}{\parbox[c][1.02cm]{7.4cm}{\centering\scriptsize \textbf{Prefill (\texttt{PromptPath}): $2\times 63$\,MiB CUDA-Pinned Ring}\\20 experts/chunk 4K zero-copy $\cdot$ \texttt{FileReads} fills bank $1-p$\\while H2D DMA (\texttt{copy\_}) uploads bank $p$ ($716$\,tok/s at 16K)}}
+        \end{tabular}
+    };
+
+    \node[aux, below left=0.58cm and -7.75cm of t2] (pack) {
+        \textbf{\texttt{v8-lossless-q256.basalt} Pack (54.55\,GiB, 247 extents)}\\
+        {\scriptsize $14,848/14,848$ experts ($100.0\%$) 4096\,B-aligned $\cdot$ $B(256)=51\times 4096$\,B $\cdot$ SHA-256 OK}
+    };
+    \node[aux, below right=0.58cm and -7.75cm of t2] (vis) {
+        \textbf{Lazy Pixtral Vision Encoder (On-Demand Staging)}\\
+        {\scriptsize $0$\,MiB RAM at rest ($+3.11$\,GiB reclaimed) $\cdot$ Loaded on demand and released after \texttt{[IMG]}}
+    };
+
+    \draw[arr] (pack.north) -- node[left, font=\scriptsize, xshift=-3pt] {100\% 4\,KiB Zero-Copy} (pack.north |- t2.south);
+    \draw[darr] (vis.north) -- node[right, font=\scriptsize, xshift=3pt] {Image requests only} (vis.north |- t2.south);
+    \draw[arr] ([xshift=-3.3cm]t2.north) -- node[left, font=\scriptsize] {Decode: NVMe DMA $\rightarrow$ DDR5 Pool} ([xshift=-3.3cm]t1.south);
+    \draw[arr] ([xshift=3.3cm]t2.north) -- node[right, font=\scriptsize] {Prefill: Pinned Ring $\rightarrow$ PCIe H2D} ([xshift=3.3cm]t1.south);
+    \draw[arr] ([xshift=-3.3cm]t1.north) -- node[left, font=\scriptsize] {\texttt{MoeBell} + 768-dim Latent Merge} ([xshift=-3.3cm]t0.south);
+    \draw[arr] ([xshift=3.3cm]t1.north) -- node[right, font=\scriptsize] {Adaptive promotions + H2D DMA} ([xshift=3.3cm]t0.south);
+\end{tikzpicture}%
+}
+\caption{Final three-tier memory hierarchy in \texttt{basalt-edge} (\texttt{edge-v0.4.1}) for running Mistral 5 Nano (95B-A7B) on 12\,GB VRAM and 32\,GB RAM with 64K context, lazy vision, a global shared DDR5 pool, 5-draft MTP speculation, and $100\%$ 4\,KiB zero-copy \texttt{O\_DIRECT} NVMe reads.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Foundation (\texttt{edge-v0.1.0}): \texttt{O\_DIRECT}, Lazy Vision, and Ragged MXFP4}
+
+Our first release established four core mechanisms:
+\begin{itemize}
+    \item \textbf{Unbuffered \texttt{O\_DIRECT} decode and prefill:} Under \texttt{-{}-expert-io direct} (auto-enabled on disk spill), \texttt{ExpertTier} bypasses \texttt{mmap}, and \texttt{FileReads} issues $512$\,KiB \texttt{io\_uring} reads ($\text{QD}=64$) directly into pinned DDR5 victim slots during decode or a $2\times 63$\,MiB CUDA-pinned ring in \texttt{PromptPath}, achieving $0$\,B swap growth.
+    \item \textbf{On-demand Pixtral vision:} \texttt{ImageEncoder::prepare()} validates all \texttt{v.*} offsets with $0$\,MiB allocation at rest, reclaiming $3.11$\,GiB of RAM for DDR5 experts and staging vision weights only when a request includes images.
+    \item \textbf{Native ragged MXFP4 (\texttt{experts.layout v8}):} With $L=768$ ($24$ MXFP4 blocks per row) and any hidden width $F_{l,e}$ divisible by 32, blob length follows an exact bijection:
+    \begin{align}
+    \label{eq:bijection}
+        \text{bytes}(W_1) = \text{bytes}(W_2) &= 408\,F_{l,e}, \nonumber \\
+        B(F_{l,e}) &= 816\,F_{l,e}\ \text{bytes}.
+    \end{align}
+    We wired \texttt{v8} through CPU (\texttt{ExpertJobMulti::fmt}, fixing two latent global-width bugs in \texttt{pool.cpp}), GPU Decode (\texttt{d\_ff\_tab} + dedicated kernels in \texttt{iq\_ragged\_mxfp4.cu}), and GPU Prefill (\texttt{mxfp4\_expand\_ragged} walking $W_2$ rows backward for collision-free in-place expansion with $0$\,B extra VRAM).
+    \item \textbf{Adaptive pure-LRU DDR5 cache vs W-TinyLFU:} A/B testing showed a W-TinyLFU admission filter rejected $252,784$ cold reads to scratch and starved \texttt{prose} ($8.3$\,tok/s) after $7,450$ tokens of \texttt{struct}; pure LRU dropped scratch rejections to $0$, cut SSD reads by $42.6\%$, and unlocked SSD $\rightarrow$ DDR5 $\rightarrow$ VRAM promotion.
+\end{itemize}
+
+\subsection{Block 1 (\texttt{edge-v0.2.0}): Adaptive MTP, Elastic \texttt{ext\_}, and \texttt{FIXED\_FILE}}
+
+Three surgical upgrades built directly on \texttt{edge-v0.1.0}:
+\begin{enumerate}
+    \item \textbf{Adaptive VRAM promotion for MTP Layer 28:} Previously, the MTP-3 drafter kept a frozen VRAM set after load. Recording its selections in \texttt{draft\_choices()} and running \texttt{learn\_mtp()} \emph{after} \texttt{issue\_after()} avoids delaying main-layer H2D copies while lifting \texttt{L28} VRAM hits to $80.4$--$81.6\%$ and pushing \texttt{struct} from $49$ to $64.3$\,tok/s ($89.3\%$ draft acceptance).
+    \item \textbf{Elastic \texttt{ext\_} VRAM slots over idle KV headroom:} Because 64K INT8 KV grows on demand in \texttt{copies-only} mode, idle KV headroom was reclaimed via \texttt{ext\_} ($60 \rightarrow 65$ VRAM slots/layer, $+145$ GDDR7 experts), preserving the verified \texttt{lend $\rightarrow$ shrink $\rightarrow$ reclaim $\rightarrow$ grow} cycle across 16K prompts.
+    \item \textbf{\texttt{IORING\_REGISTER\_FILES} and \texttt{forget\_use()}:} Registering the pack descriptor eliminates kernel \texttt{fget/fput} reference counting per SQE, while wiring \texttt{forget\_use()} with a safe warmup window speeds up eviction of stale experts across conversation switches.
+\end{enumerate}
+
+\subsection{Block 2 (\texttt{edge-v0.3.0}): Global Shared DDR5 Pool (\texttt{L00}--\texttt{L27})}
+
+Static per-layer DDR5 weights (\texttt{kRamLayerWeights}) flattened \texttt{conv+prose} misses cleanly, but exposed a structural limitation: over $7,450+$ tokens of structured code (\texttt{struct}), deeper layers (\texttt{L21}--\texttt{L25}) absorbed $35,672$ SSD misses because their per-layer DDR5 budget was fixed.
+
+In \texttt{edge-v0.3.0}, we pooled all $\sim$4,300 DDR5 slots across \texttt{L00}--\texttt{L27} into a \textbf{single global shared LRU pool} with a 48-slot/layer safety floor (keeping \texttt{L28} isolated). Whenever \texttt{ExpertTier::apply()} promotes an expert to VRAM, its DDR5 copy is immediately stamped $0$ (\textbf{live L1/L2 exclusivity}) so the very next cold miss in \emph{any} layer reclaims that slot in $O(1)$. At identical host RAM, capacity migrates organically to high-entropy layers (\texttt{L00}--\texttt{L05}: $300$--$386$ slots) while low-entropy layers shrink (\texttt{L15}, \texttt{L21}: $36$--$62$ slots), cutting total SSD reads by \textbf{$-22.3\%$} ($134,298 \rightarrow 104,303$; \textbf{$-54.9\%$} across \texttt{L21}--\texttt{L25}) and boosting \texttt{tg struct} to \textbf{$79.0$\,tok/s} ($+22.9\%$).
+
+\subsection{Block 3 (\texttt{edge-v0.4.0}): CQE Streaming and 4K Zero-Copy Alignment}
+
+\subsubsection{Batched \texttt{io\_uring} Submission and Per-Blob CQE Streaming}
+Inspecting \texttt{FileReads::read\_direct} revealed two avoidable latencies: $512$\,KiB pieces were submitted one by one via \texttt{direct\_.submit()} (issuing dozens of \texttt{io\_uring\_enter} syscalls per layer instead of one \texttt{submit\_batch()}), and \texttt{TierExperts::run} stalled all 14 CPU workers inside \texttt{direct\_reads.wait()} until \emph{every} cold expert in the layer completed.
+
+We refactored \texttt{FileReads} to submit in batches via \texttt{submit\_batch()}, enable \texttt{IORING\_SETUP\_COOP\_TASKRUN} on modern Linux kernels (with automatic fallback on \texttt{EINVAL}), and expose \texttt{wait\_ready()}, publishing each blob index the instant its last $512$\,KiB piece completes. As shown in Algorithm~1 (Fig.~\ref{fig:alg}), CPU workers immediately start computing the first landed cold expert while NVMe continues streaming the remaining ones in parallel ($1.77$--$1.83$ CPU waves/layer in decode; $5.77$--$6.78$ in the quality suite).
+
+\begin{figure}[t]
+\centering
+\scriptsize
+\begin{tabular}{@{}p{0.96\columnwidth}@{}}
+\toprule
+\textbf{Algorithm 1:} \texttt{O\_DIRECT} CQE Streaming + Global DDR5 Pool in \texttt{TierExperts::run} \\
+\midrule
+\textbf{Input:} Layer $l$, rows $R$, pairs $(r,e)$, global DDR5 LRU pool (\texttt{L00}--\texttt{L27}). \\
+\textbf{1:} Split off-card pairs into $J_{\text{RAM}}$ (global LRU stamp) and unique cold list $C_{\text{NVMe}}$. \\
+\textbf{2:} \textbf{For each} $e \in C_{\text{NVMe}}$: reserve $d_e \leftarrow \texttt{direct\_ram\_reserve}(l,e)$ (reclaiming stamp-$0$ VRAM duplicates from any layer first). \\
+\textbf{3:} \textbf{If} $|C_{\text{NVMe}}| > 0$: launch \texttt{direct\_reads.start}$(C_{\text{NVMe}} \rightarrow \{d_e\})$ via \texttt{submit\_batch}. \\
+\textbf{4:} Quantize $x_m[r] \rightarrow \text{Q8\_1}$ and run \texttt{ExpertPool} (14 workers) on $J_{\text{RAM}}$. \hfill\textit{// overlaps NVMe} \\
+\textbf{5:} \textbf{While} \texttt{direct\_reads.wait\_ready}$(\mathcal{R}) > 0$ \textit{(fast path $|C_{\text{NVMe}}| \le 16$)}: \\
+\textbf{6:} \quad Commit each $k \in \mathcal{R}$ via \texttt{direct\_ram\_commit} (visible to \texttt{promote()}). \\
+\textbf{7:} \quad Run \texttt{ExpertPool} on $\mathcal{R}$'s pairs while NVMe streams remaining cold experts. \\
+\textbf{8:} Publish \texttt{bell->done} to unblock \texttt{moe\_merge\_kernel} on GPU. \\
+\bottomrule
+\end{tabular}
+\caption{Per-blob CQE streaming overlapping CPU execution of early-arriving cold experts with remaining NVMe \texttt{O\_DIRECT} reads.}
+\label{fig:alg}
+\end{figure}
+
+\subsubsection{The 4096-Byte Page-Alignment Discovery (\texttt{quantum=128} vs \texttt{256})}
+Auditing binary offsets across \texttt{.basalt} packs uncovered a striking interaction between ragged width compaction and \texttt{O\_DIRECT} storage. From Eq.~\eqref{eq:bijection}, an expert of width $F_{l,e}$ occupies $B(F_{l,e}) = 816\,F_{l,e}$ bytes. To guarantee every expert begins and ends on a $4096$\,B boundary---required for zero-copy \texttt{O\_DIRECT} landing without copying through \texttt{FileReads}'s staging buffer---the compaction quantum $q$ must satisfy $816\,q \equiv 0 \pmod{4096}$. Since $\gcd(816, 4096) = 16$, the minimal universal 4K-aligned quantum is:
+\begin{align}
+\label{eq:q256}
+    q_{\text{4K}} &= \frac{4096}{\gcd(816, 4096)} = 256, \nonumber \\
+    B(256) &= 208,896 = 51 \times 4096\ \text{B}.
+\end{align}
+In our initial lossless pack (\texttt{v8-lossless}, \texttt{quantum=128}), $B(128) = 104,448 = 25.5 \times 4096$\,B: every odd multiple of 128 shifted all subsequent offsets by $+2048$\,B. Exact pack inspection revealed that \textbf{16 of 29 layers started misaligned by $+2048$\,B} and only \textbf{$6,328 / 14,848$ experts ($42.6\%$)} satisfied 4K zero-copy, compared to \textbf{$100.0\%$} in uniform \texttt{v6}. The remaining $57.4\%$ forced CPU staging \texttt{memcpy} across hundreds of gigabytes and read two extra $4$\,KiB pages at both boundaries.
+
+We also tested relaxing \texttt{O\_DIRECT} alignment to the Micron 2500 NVMe's $512$\,B logical sector size (which the kernel accepted with \texttt{errno=0}). Yet direct microbenchmarking proved $512$\,B-aligned reads were \textbf{$12.4\%$ slower} than $4096$\,B reads ($6.44$\,ms vs $5.73$\,ms for 6-expert batches) due to 4\,KiB internal NAND page read amplification in the SSD's FTL. Conversely, true $4096$\,B zero-copy via \texttt{-{}-quantum 256} accelerated typical 2-expert cold misses by \textbf{$+25.3\%$} ($2.638 \rightarrow 2.112$\,ms, $2.53 \rightarrow 3.17$\,GB/s) and 6-expert batches by $+7.9\%$ ($5.636 \rightarrow 5.219$\,ms).
+
+Repacking with \texttt{-{}-quantum 256} (\texttt{v8-lossless-q256.basalt}, $54.55$\,GiB---just $+0.16$\,GiB over \texttt{q128}---SHA-256 verified, and now the default in \texttt{compact\_mistral5.py}) captures both advantages simultaneously: \textbf{$14,848/14,848$ ($100.0\%$) 4K zero-copy}, $4\times$ fewer \texttt{ext4} extents ($247$ vs $1,011$), and all \textbf{$65$ VRAM slots/layer} from dead-neuron compaction in \texttt{L00}--\texttt{L07}.
+
+\subsection{Extended 5-Draft MTP Speculation (\texttt{edge-v0.4.1})}
+
+Step-level profiling of \texttt{edge-v0.4.0} showed MTP-3 drafting took only $4\%$ of total decode time ($4.6$\,s vs $112.1$\,s in verification), while $47.6\%$ of verify steps hit the fixed \texttt{kMaxDrafts=3} (\texttt{-{}-spec 4}) cap despite $86$--$89\%$ acceptance on structured code. Because Mistral 5 uses a single recurrent MTP block and decode verification already allocates \texttt{kRows=16} scratch rows in VRAM at zero extra cost, we raised \texttt{kMaxDrafts} to $15$ and set \texttt{-{}-spec 6} ($5$ MTP drafts) as default, letting \texttt{DraftPolicy} trim window length online whenever extra MoE rows outweigh expected acceptance. Steps 4 and 5 sustained real acceptance rates of $82.3\%$ and $76.4\%$, cutting steady-state SSD reads by \textbf{$-7.4\%$} ($112.6\text{K} \rightarrow 104.2\text{K}$) and CPU time by $-6.5\%$ ($39.5 \rightarrow 36.9$\,s), whereas \texttt{-{}-spec 8} showed diminishing returns.
+
+% ==============================================================================
+\section{MXFP4 Weight Audit and Compaction}
+\label{sec:compact}
+
+Our streaming utility \texttt{compact\_mistral5.py} scans and repacks an existing \texttt{.basalt} file layer by layer ($<2$\,GiB RAM), preserving non-expert sections verbatim with SHA-256 verification. Surviving $W_1$ rows and intact 32-column $W_2$ blocks are copied \textbf{bit for bit}; only neurons from partially dead blocks are repacked after applying a shared permutation $\pi$ sorted by mean $W_2$ \texttt{UE8M0} exponent to minimize dynamic-range loss.
+
+Scanning all 29 MoE layers ($93,415,538,688$ nibbles, $60,817,408$ neurons, in $28.0$\,s) established clear structural statistics (Fig.~\ref{fig:radiography}):
+\begin{itemize}
+    \item Zero nibbles make up $10.64\%$ of weights with exact $50/50$ sign symmetry: $4,966,975,361$ are $+0.0$ ($5.32\%$) and $4,967,862,540$ are $-0.0$ ($5.32\%$).
+    \item Strictly dead neurons total $1,273,614$ ($2.09\%$), $100\%$ from zero columns in $W_2$ (\texttt{w1-dead=0}), clustered in \texttt{L00}--\texttt{L07} (\texttt{L00} drops to $81.9\%$ live, min $846/4096$), whereas \texttt{L16}--\texttt{L28} are nearly $100\%$ live.
+    \item Lossless compaction reduces experts from $46.22$\,GiB to $45.62$\,GiB at $q=256$ ($54.55$\,GiB total, $100\%$ 4K zero-copy) vs $45.46$\,GiB at $q=128$ ($54.39$\,GiB, $42.6\%$ 4K). For ablation, \texttt{compact-32g} pruned experts statically to $20.50$\,GiB via $\|W_2[:,i]\|_2 \cdot \|W_1[i,:]\|_2^2$.
+\end{itemize}
+
+\begin{figure*}[!t]
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[
+    group style={group size=2 by 1, horizontal sep=1.9cm},
+    height=4.3cm,
+    tick label style={font=\scriptsize},
+    label style={font=\footnotesize},
+    title style={font=\footnotesize\bfseries},
+    legend style={font=\scriptsize, cells={anchor=west}}
+]
+\nextgroupplot[
+    width=0.55\textwidth,
+    title={(a) Live neurons and median width $F_{l,e}$ per MoE layer (\texttt{L00}--\texttt{L28})},
+    xlabel={MoE Layer ($l$)},
+    ylabel={Live neurons (\%)},
+    ymin=75, ymax=103,
+    xmin=-0.8, xmax=28.8,
+    xtick={0,4,8,12,16,20,24,28},
+    xticklabels={L00,L04,L08,L12,L16,L20,L24,L28},
+    ymajorgrids=true,
+    grid style={dashed, gray!40},
+    legend pos=south east
+]
+\addplot[ybar, bar width=3.8pt, fill=ieeeCyan!45, draw=ieeeBlue, area legend] coordinates {
+    (0,81.9) (1,94.0) (2,91.1) (3,90.1) (4,96.9) (5,97.3) (6,93.5) (7,98.1)
+    (8,99.5) (9,99.1) (10,99.5) (11,99.8) (12,99.6) (13,99.8) (14,99.5) (15,99.8)
+    (16,100.0) (17,100.0) (18,99.9) (19,99.9) (20,100.0) (21,100.0) (22,100.0) (23,100.0)
+    (24,100.0) (25,100.0) (26,100.0) (27,99.9) (28,100.0)
+};
+\addlegendentry{Mean live neurons (\%)}
+
+\addplot[color=ieeeOrange, line width=1.1pt, mark=*, mark size=1.1pt] coordinates {
+    (0,83.5) (1,96.3) (2,92.4) (3,91.7) (4,97.4) (5,98.5) (6,94.6) (7,99.1)
+    (8,99.7) (9,99.6) (10,100.0) (11,100.0) (12,100.0) (13,100.0) (14,100.0) (15,100.0)
+    (16,100.0) (17,100.0) (18,100.0) (19,100.0) (20,100.0) (21,100.0) (22,100.0) (23,100.0)
+    (24,100.0) (25,100.0) (26,100.0) (27,100.0) (28,100.0)
+};
+\addlegendentry{Median $F_{l,e}/4096$ (\%)}
+
+\nextgroupplot[
+    width=0.38\textwidth,
+    title={(b) MXFP4 nibble breakdown and dead neurons},
+    ybar,
+    bar width=16pt,
+    ylabel={Share (\%)},
+    ymin=0, ymax=108,
+    enlarge x limits=0.22,
+    symbolic x coords={Non-zero, +0.0, -0.0, Dead},
+    xtick=data,
+    nodes near coords,
+    nodes near coords style={font=\scriptsize, /pgf/number format/fixed, /pgf/number format/precision=2},
+    every node near coord/.append style={yshift=2pt},
+    ymajorgrids=true,
+    grid style={dashed, gray!40},
+    xlabel={MXFP4 weight category (\% of total)}
+]
+\addplot[fill=ieeeGreen!55, draw=ieeeGreen!80!black] coordinates {
+    (Non-zero, 89.36) (+0.0, 5.32) (-0.0, 5.32) (Dead, 2.09)
+};
+\end{groupplot}
+\end{tikzpicture}
+\caption{Empirical weight audit of Mistral 5 Nano ($29\times 512$ experts, $93.42\times 10^9$ nibbles, $60.82\times 10^6$ neurons). (a) Strictly dead neurons concentrate in \texttt{L00}--\texttt{L07}, while \texttt{L16}--\texttt{L28} are nearly $100\%$ live. (b) Exact $50/50$ split between $+0.0$ and $-0.0$ nibbles ($10.64\%$ total) and $2.09\%$ dead neurons overall.}
+\label{fig:radiography}
+\end{figure*}
+
+% ==============================================================================
+\section{Experimental Setup and Methodology}
+\label{sec:setup}
+
+All experiments ran on an \textit{MSI Vector 16 HX AI A2XWHG} laptop under Linux \texttt{7.0.11}:
+\begin{itemize}
+    \item \textbf{GPU:} NVIDIA GeForce RTX 5070 Ti Laptop ($12,227$\,MiB GDDR7, \texttt{sm\_120}, driver \texttt{580.173.02}, CUDA \texttt{13.0.88}, cuBLAS \texttt{13.1.1}, $90$--$110$\,W Dynamic Boost).
+    \item \textbf{CPU, RAM, and NVMe:} Intel Core Ultra 7 255HX ($20$ threads: 8 P-cores + 12 E-cores, \texttt{AVX2}/\texttt{AVX-VNNI}, GCC \texttt{13.3.0}), $30$\,GiB usable DDR5 ($102.06$\,GB/s measured 14-thread read ceiling), and a Micron 2500 NVMe PCIe 4.0 x4 SSD ($512$\,B logical sector, \texttt{max\_sectors\_kb=128}).
+\end{itemize}
+
+For controlled apples-to-apples comparisons across milestones (\texttt{edge-v0.1.0} through \texttt{edge-v0.4.1}), we fixed the DDR5 expert budget via \texttt{-{}-diag-tier-ram 155} ($14.0$\,GiB), \texttt{-{}-pool-workers 14}, \texttt{-{}-kv int8 -{}-max-context 65536 -{}-vision -{}-vram-reserve-mib 150 -{}-ram-reserve-mib 1024}, and seed 42 in \texttt{basalt-bench} (\texttt{conv,struct,prose} + \texttt{pp16384}). Output quality was verified at every milestone against the official BF16 reference in \texttt{jesdga/basalt-quality-v2} ($11$ conversations, $3,709$ assistant tokens, $2,000$ bootstrap resamples). Whereas controlled CLI benchmarks ran inside an isolated container where \texttt{io\_uring\_setup} falls back to 8-thread \texttt{O\_DIRECT} \texttt{pread}, live interactive serving via \texttt{basalt serve} (reasoning enabled, automatic RAM sizing) ran directly on the host Linux 7.0.11 kernel with native \texttt{io\_uring} (\texttt{FIXED\_FILE} + \texttt{COOP\_TASKRUN}).
+
+% ==============================================================================
+\section{Results}
+\label{sec:results}
+
+\subsection{Numerical Parity and Response Fidelity vs BF16}
+
+All unit and parity suites (\texttt{4/4} \texttt{pytest}, \texttt{direct\_file\_async\_test}, \texttt{tier\_policy\_test}, \texttt{mistral5\_kernels\_parity}) passed cleanly. The ragged GPU kernel matches the zero-padded uniform kernel with $0.000\times 10^0$ max error, \texttt{mxfp4\_expand\_ragged} is bit-exact, and \texttt{iq\_ragged\_mxfp4.cu} compiles in $1.87$\,s. Table~\ref{tab:quality} and Fig.~\ref{fig:kld} summarize response fidelity across all $3,709$ assistant tokens.
+
+\begin{table}[t]
+\centering
+\caption{Response Fidelity vs BF16 (\texttt{basalt-quality-v2}, $3,709$ tokens, $B=2000$)}
+\label{tab:quality}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Variant / Milestone} & \textbf{Mean KLD} & \textbf{Median} & \textbf{Top-1 (\%)} & \textbf{PPL ratio} & \textbf{Wall Time} \\
+\midrule
+Original \texttt{v6} static & $0.00314 \pm 0.00063$ & $0.000051$ & $98.11 \pm 0.44$ & $1.0025$ & $345$\,s \\
+\texttt{v8-lossless} (\texttt{v0.1.0}) & $0.00300 \pm 0.00048$ & $0.000055$ & $98.09 \pm 0.37$ & $1.0030$ & $86$\,s \\
+\texttt{v8-lossless} (\texttt{v0.3.0}) & $0.00296 \pm 0.00049$ & $0.000053$ & $98.22 \pm 0.39$ & $1.0020$ & $98$\,s \\
+\texttt{v8-lossless} (\texttt{v0.4.0} q128) & $0.00298 \pm 0.00049$ & $0.000052$ & $\mathbf{98.27 \pm 0.36}$ & $1.0023$ & $91$\,s \\
+\textbf{\texttt{v8-lossless-q256} (\texttt{v0.4.0})} & $\mathbf{0.00323 \pm 0.00065}$ & $\mathbf{0.000051}$ & $\mathbf{98.25 \pm 0.35}$ & $\mathbf{1.0034}$ & $\mathbf{64\,\text{s}}$ \\
+\texttt{v8-lossless-q256} (\texttt{v0.4.1})$^\ddagger$ & $0.00332 \pm 0.00049$ & $0.000129$ & $98.03 \pm 0.39$ & $1.0028$ & $104$\,s \\
+\midrule
+\texttt{compact-32g} (rejected) & $0.35052 \pm 0.03661$ & $0.017888$ & $83.96 \pm 1.29$ & $1.4377$ & $119$\,s \\
+\bottomrule
+\multicolumn{6}{@{}l@{}}{\scriptsize $^\ddagger$Expanded 12-conversation slice ($4,824$ rows) on cooled NVMe (\texttt{-{}-spec 6}).}
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[
+    group style={group size=2 by 1, horizontal sep=1.9cm},
+    height=4.3cm,
+    tick label style={font=\scriptsize},
+    label style={font=\footnotesize},
+    title style={font=\footnotesize\bfseries},
+    legend style={font=\scriptsize, cells={anchor=west}}
+]
+\nextgroupplot[
+    width=0.50\textwidth,
+    title={(a) KL divergence quantiles vs BF16 (log scale)},
+    ymode=log,
+    ymin=0.000012, ymax=35,
+    symbolic x coords={Median, P90, P95, P99, P99.9, Max},
+    xtick=data,
+    ylabel={KL Divergence},
+    xlabel={Quantile across $3,709$ assistant response tokens},
+    ymajorgrids=true,
+    grid style={dashed, gray!40},
+    legend style={at={(0.98,0.04)}, anchor=south east, font=\tiny, inner sep=2pt}
+]
+\addplot[color=ieeeGray, line width=1.1pt, mark=square*, mark size=1.8pt, dashed] coordinates {
+    (Median, 0.000051) (P90, 0.008536) (P95, 0.015482) (P99, 0.039884) (P99.9, 0.115760) (Max, 0.440583)
+};
+\addlegendentry{Original \texttt{v6} (55.15\,GiB)}
+
+\addplot[color=ieeeBlue, line width=1.2pt, mark=diamond*, mark size=2.1pt] coordinates {
+    (Median, 0.000052) (P90, 0.008791) (P95, 0.015140) (P99, 0.036659) (P99.9, 0.093545) (Max, 0.158256)
+};
+\addlegendentry{\texttt{v8-lossless} \texttt{q128} (\texttt{v0.4.0})}
+
+\addplot[color=ieeeGreen, line width=1.4pt, mark=*, mark size=2pt] coordinates {
+    (Median, 0.000051) (P90, 0.008528) (P95, 0.016201) (P99, 0.038406) (P99.9, 0.085131) (Max, 0.429637)
+};
+\addlegendentry{\texttt{v8-lossless-q256} (4K zero-copy)}
+
+\addplot[color=ieeeRed, line width=1.2pt, mark=triangle*, mark size=2.2pt] coordinates {
+    (Median, 0.017888) (P90, 0.923599) (P95, 1.795406) (P99, 4.816141) (P99.9, 9.515427) (Max, 11.758731)
+};
+\addlegendentry{\texttt{compact-32g} (rejected)}
+
+\nextgroupplot[
+    width=0.42\textwidth,
+    title={(b) BF16 quality suite runtime (11 convs, 93K SSD reads)},
+    ybar,
+    bar width=14pt,
+    ymin=0, ymax=410,
+    enlarge x limits=0.18,
+    symbolic x coords={v6, v8 stat, comp32g, v0.4 q128, v0.4 q256},
+    xticklabels={{\texttt{v6}},{\texttt{v8} stat.},{\texttt{comp32g}},{\texttt{q128}},{\textbf{\texttt{q256}}}},
+    xtick=data,
+    ylabel={Wall time (s)},
+    xlabel={Variant (lower is faster)},
+    nodes near coords,
+    nodes near coords style={font=\scriptsize, anchor=south, yshift=1pt},
+    ymajorgrids=true,
+    grid style={dashed, gray!40}
+]
+\addplot[fill=ieeeCyan!55, draw=ieeeBlue] coordinates {
+    (v6, 345) (v8 stat, 264) (comp32g, 119) (v0.4 q128, 91) (v0.4 q256, 64)
+};
+\node[font=\tiny, color=ieeeRed, anchor=south] at (axis cs:comp32g,155) {$-14\%$ Top-1};
+\node[font=\tiny, color=ieeeGreen!80!black, anchor=south] at (axis cs:v0.4 q256,105) {\textbf{$5.4\times$ lossless}};
+\end{groupplot}
+\end{tikzpicture}
+\caption{Response quality against BF16 and evaluation speed. (a) Both \texttt{q128} and \texttt{q256} match official \texttt{v6} across every KLD quantile (median $0.000051$, P90 $0.00853$, Top-1 $98.25$--$98.27\%$), while \texttt{compact-32g} degrades KL by two orders of magnitude. (b) Combining CQE streaming with $100\%$ 4K zero-copy cuts full suite wall time from $345$\,s to $64$\,s ($5.4\times$).}
+\label{fig:kld}
+\end{figure*}
+
+Every \texttt{v8-lossless} milestone remains statistically indistinguishable from official \texttt{v6} (median $0.000051$, P90 $0.00853$, Top-1 $98.25$--$98.27\%$), while \texttt{v8-lossless-q256} runs the 11-conversation suite $5.4\times$ faster ($345 \rightarrow 64$\,s, cutting an extra $30\%$ purely by moving from $42.6\%$ to $100\%$ 4K alignment). By contrast, uncalibrated static pruning (\texttt{compact-32g}) degraded perplexity by $+43.8\%$ (Top-1 $83.96\%$) because $97.91\%$ of Mistral 5 Nano's neurons are live.
+
+\subsection{Cumulative Throughput Progression (\texttt{v0.1.0} $\rightarrow$ \texttt{v0.4.1})}
+
+Table~\ref{tab:evolution} and Fig.~\ref{fig:evolution} track end-to-end throughput under the controlled regime (\texttt{-{}-diag-tier-ram 155}, 64K INT8 KV, lazy vision, 14 CPU workers). Each block delivers a clear gain on its targeted bottleneck:
+
+\begin{table}[t]
+\centering
+\caption{Cumulative \texttt{basalt-bench} Progression (64K INT8, \texttt{-{}-vision}, \texttt{seed 42})}
+\label{tab:evolution}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Milestone / Config} & \textbf{\texttt{conv}} & \textbf{\texttt{struct}} & \textbf{\texttt{prose}} & \textbf{\texttt{pp16384}} & \textbf{SSD / VRAM Hit} \\
+\midrule
+Static \texttt{O\_DIRECT} baseline & $6.25$ & $6.30$ & $7.75$ & $548$ & --- / $32.9$--$58.7\%$ \\
+\texttt{edge-v0.1.0} (\texttt{opt4}, $r=2$) & $31.1$ & $48.8$ & $44.9$ & $498^\dagger$ & $291.8$K ($r=2$) / $67.4\%$ \\
+\texttt{edge-v0.2.0} (MTP + \texttt{ext\_}) & $32.4$ & $64.3$ & $43.1$ & $489$ & $134.3$K / $70.9\%$ \\
+\texttt{edge-v0.3.0} (Global DDR5) & $32.0$ & $79.0$ & $47.1$ & $487$ & $104.3$K / $70.5\%$ \\
+\texttt{edge-v0.4.0} (CQE + \texttt{q128}) & $33.9$ & $77.4$ & $47.1$ & --- & $103.7$K / $70.6\%$ \\
+\texttt{edge-v0.4.0} (CQE + cold \texttt{v6}) & $32.5$ & $82.9$ & $47.3$ & --- & $112.1$K / $69.3\%$ \\
+\texttt{edge-v0.4.0} (\texttt{q256} steady, \texttt{spec 4}) & $33.6$ & $79.0$ & $47.9$ & --- & $112.6$K / $70.2\%$ \\
+\textbf{\texttt{edge-v0.4.1} (\texttt{q256} steady, \texttt{spec 6})} & $\mathbf{35.8}$ & $\mathbf{81.6}$ & $\mathbf{48.3}$ & --- & $\mathbf{104.2\text{K}}$ / $\mathbf{70.3\%}$ \\
+\textbf{\texttt{edge-v0.4.0} (\texttt{q256} SLC peak)} & $\mathbf{43.9}$ & $\mathbf{103.5}$ & $\mathbf{57.7}$ & $\mathbf{716}$ & $\mathbf{105.1\text{K}}$ / $\mathbf{70.2\%}$ \\
+\bottomrule
+\multicolumn{6}{@{}l@{}}{\scriptsize Units in tok/s. $^\dagger$Measured after 8\,min with NVMe at $63.9\,^\circ\text{C}$. \texttt{steady}: cooled NVMe outside SLC cache.}
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[
+    group style={group size=2 by 1, horizontal sep=1.9cm},
+    height=4.7cm,
+    tick label style={font=\scriptsize},
+    label style={font=\footnotesize},
+    title style={font=\footnotesize\bfseries},
+    legend style={font=\scriptsize, cells={anchor=west}}
+]
+\nextgroupplot[
+    width=0.56\textwidth,
+    title={(a) Decode progression at 64K context (\texttt{edge-v0.1.0} $\rightarrow$ \texttt{v0.4.0})},
+    ybar=2pt,
+    bar width=7.5pt,
+    ymin=0, ymax=122,
+    enlarge x limits=0.14,
+    symbolic x coords={Stat., v0.1, v0.2, v0.3, v0.4 v6, v0.4 q256},
+    xticklabels={{Static},{\texttt{v0.1}},{\texttt{v0.2}},{\texttt{v0.3}},{\texttt{v0.4} \texttt{v6}},{\textbf{\texttt{v0.4 q256}}}},
+    xtick=data,
+    ylabel={Decode throughput (tok/s)},
+    xlabel={Optimization milestone (\texttt{-{}-diag-tier-ram 155})},
+    nodes near coords,
+    nodes near coords style={font=\tiny, anchor=south, yshift=1pt, /pgf/number format/fixed, /pgf/number format/precision=0},
+    ymajorgrids=true,
+    grid style={dashed, gray!40},
+    legend style={at={(0.02,0.98)}, anchor=north west, legend columns=3, font=\tiny, column sep=3pt}
+]
+\addplot[fill=ieeeCyan!55, draw=ieeeBlue] coordinates {
+    (Stat., 6.3) (v0.1, 31.1) (v0.2, 32.4) (v0.3, 32.0) (v0.4 v6, 32.5) (v0.4 q256, 43.9)
+};
+\addlegendentry{\texttt{conv}}
+
+\addplot[fill=ieeeGreen!65, draw=ieeeGreen!85!black] coordinates {
+    (Stat., 6.3) (v0.1, 48.8) (v0.2, 64.3) (v0.3, 79.0) (v0.4 v6, 82.9) (v0.4 q256, 103.5)
+};
+\addlegendentry{\texttt{struct}}
+
+\addplot[fill=ieeeOrange!65, draw=ieeeOrange!90!black] coordinates {
+    (Stat., 7.8) (v0.1, 44.9) (v0.2, 43.1) (v0.3, 47.1) (v0.4 v6, 47.3) (v0.4 q256, 57.7)
+};
+\addlegendentry{\texttt{prose}}
+
+\nextgroupplot[
+    width=0.38\textwidth,
+    title={(b) NVMe \texttt{O\_DIRECT} microbenchmark ($512$\,KiB, 8 thr.)},
+    ybar=3pt,
+    bar width=11pt,
+    ymin=0, ymax=8.0,
+    enlarge x limits=0.28,
+    symbolic x coords={2 exp (6.4 MiB), 6 exp (19.1 MiB)},
+    xtick=data,
+    ylabel={Latency (ms)},
+    xlabel={Per-layer cold misses on Micron 2500 NVMe},
+    nodes near coords,
+    nodes near coords style={font=\tiny, anchor=south, yshift=1pt, /pgf/number format/fixed, /pgf/number format/precision=2},
+    ymajorgrids=true,
+    grid style={dashed, gray!40},
+    legend style={at={(0.02,0.98)}, anchor=north west, font=\tiny, inner sep=2pt}
+]
+\addplot[fill=ieeeRed!55, draw=ieeeRed!85!black] coordinates {
+    (2 exp (6.4 MiB), 2.64) (6 exp (19.1 MiB), 5.64)
+};
+\addlegendentry{\texttt{q32/q128} misaligned + \texttt{memcpy}}
+
+\addplot[fill=ieeeGray!55, draw=ieeeGray] coordinates {
+    (2 exp (6.4 MiB), 2.48) (6 exp (19.1 MiB), 6.44)
+};
+\addlegendentry{512\,B aligned (4K FTL amplif.)}
+
+\addplot[fill=ieeeGreen!65, draw=ieeeGreen!85!black] coordinates {
+    (2 exp (6.4 MiB), 2.11) (6 exp (19.1 MiB), 5.22)
+};
+\addlegendentry{\texttt{q256} 4096\,B zero-copy ($+25.3\%$)}
+\end{groupplot}
+\end{tikzpicture}
+\caption{Cumulative speedup across all three blocks and NVMe alignment microbenchmark. (a) \texttt{tg struct} scales $16.4\times$ from $6.3$ to $103.5$\,tok/s (\texttt{conv} $7.0\times$, \texttt{prose} $7.4\times$). (b) On the Micron 2500 NVMe, \texttt{q256} 4K zero-copy cuts 2-expert miss latency by $25.3\%$, whereas 512\,B sector alignment degrades 6-expert batches via 4\,KiB NAND page amplification.}
+\label{fig:evolution}
+\end{figure*}
+
+One methodological caveat deserves explicit mention: on \texttt{v0.4.0 q256}, startup load dropped from $11$\,s to $7$\,s, \texttt{pp16384} jumped from $487$ to \textbf{$716$\,tok/s} ($+47\%$, $14,856$ tokens in $20.8$\,s), and \texttt{prose} repeated $57.5$ and $57.7$\,tok/s cleanly. Because \texttt{v8-lossless-q256.basalt} had just been written sequentially, part of that peak combines permanent gains ($100\%$ 4K zero-copy and $4\times$ lower fragmentation: $247$ vs $1,011$ extents) with the Micron 2500 controller's internal dynamic SLC cache (while \texttt{O\_DIRECT} still bypasses 100\% of Linux OS RAM cache). Even fully cold on \texttt{v6} (with 2 fewer VRAM slots/layer and $+8,462$ extra SSD reads), 4K alignment + CQE streaming already reached \textbf{$82.9$\,tok/s} on \texttt{struct}, establishing a strong steady-state floor.
+
+\begin{figure*}[!t]
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[
+    group style={group size=2 by 1, horizontal sep=1.9cm},
+    height=4.3cm,
+    tick label style={font=\scriptsize},
+    label style={font=\footnotesize},
+    title style={font=\footnotesize\bfseries},
+    legend style={font=\scriptsize, cells={anchor=west}}
+]
+\nextgroupplot[
+    width=0.53\textwidth,
+    title={(a) Live global DDR5 pool residency by layer (\texttt{edge-v0.4.0})},
+    xlabel={MoE Layer ($l$, \texttt{L28}=MTP fixed at 111)},
+    ylabel={Resident DDR5 slots},
+    ymin=0, ymax=430,
+    xmin=-0.8, xmax=28.8,
+    xtick={0,4,8,12,16,20,24,28},
+    xticklabels={L00,L04,L08,L12,L16,L20,L24,L28},
+    ymajorgrids=true,
+    grid style={dashed, gray!40},
+    legend pos=north east
+]
+\addplot[ybar, bar width=3.8pt, fill=ieeeGreen!55, draw=ieeeGreen!85!black, area legend] coordinates {
+    (0,386) (1,372) (2,363) (3,298) (4,347) (5,282) (6,181) (7,130)
+    (8,206) (9,104) (10,68) (11,95) (12,123) (13,57) (14,131) (15,36)
+    (16,115) (17,51) (18,147) (19,140) (20,135) (21,42) (22,70) (23,87)
+    (24,99) (25,84) (26,112) (27,151) (28,111)
+};
+\addlegendentry{Live global pool slots}
+
+\addplot[color=ieeeGray, line width=1.0pt, dashed, domain=-0.5:27.5] {155};
+\addlegendentry{Uniform mean (155/layer)}
+
+\nextgroupplot[
+    width=0.40\textwidth,
+    title={(b) Negative ablation: PCIe+CPU vs CPU-only},
+    ybar=3pt,
+    bar width=11pt,
+    ymin=0, ymax=124,
+    ytick={0,25,50,75,100},
+    enlarge x limits=0.2,
+    symbolic x coords={conv, struct, prose, CPU GB/s},
+    xticklabels={{\texttt{conv}},{\texttt{struct}},{\texttt{prose}},{CPU GB/s}},
+    xtick=data,
+    ylabel={tok/s \;|\; GB/s},
+    xlabel={Controlled A/B metric (\texttt{-{}-diag-tier-ram 155})},
+    nodes near coords,
+    nodes near coords style={font=\tiny, anchor=south, yshift=1pt, /pgf/number format/fixed, /pgf/number format/precision=1},
+    ymajorgrids=true,
+    grid style={dashed, gray!40},
+    legend style={at={(0.5,0.97)}, anchor=north, legend columns=2, font=\tiny, column sep=4pt, inner sep=2pt}
+]
+\addplot[fill=ieeeBlue!70, draw=ieeeBlue] coordinates {
+    (conv, 32.0) (struct, 79.0) (prose, 47.1) (CPU GB/s, 64.9)
+};
+\addlegendentry{\texttt{edge-v0.3.0} (DDR5 CPU)}
+
+\addplot[fill=ieeeRed!55, draw=ieeeRed!85!black] coordinates {
+    (conv, 29.8) (struct, 71.7) (prose, 42.1) (CPU GB/s, 57.3)
+};
+\addlegendentry{\texttt{exp/pcie-cpu-hybrid}}
+\end{groupplot}
+\end{tikzpicture}
+\caption{Global DDR5 pool dynamics and negative PCIe+CPU offload ablation. (a) Global LRU organically migrates capacity into \texttt{L00}--\texttt{L05} (up to $386$ slots) while shrinking lower-entropy layers (\texttt{L15}, \texttt{L21}). (b) Concurrent PCIe DMA steals DDR5 controller bandwidth from CPU workers ($64.9 \rightarrow 57.3$\,GB/s), lowering throughput across all workloads ($-6.9\%$ to $-10.6\%$).}
+\label{fig:pool_neg}
+\end{figure*}
+
+\subsection{Global DDR5 Pool Dynamics and Negative Result: Hybrid PCIe+CPU Offload}
+
+Fig.~\ref{fig:pool_neg}(a) plots live DDR5 pool residency across \texttt{L00}--\texttt{L28} at the end of \texttt{edge-v0.4.0}: without static tuning tables, global LRU organically allocates $282$--$386$ slots to high-entropy early layers (\texttt{L00}--\texttt{L05}) and contracts low-entropy layers (\texttt{L15}, \texttt{L21}) down to $36$--$42$ slots, adapting automatically across domains.
+
+We also investigated whether harvesting unused DDR5 headroom ($65.0$\,GB/s used by AVX-VNNI vs $102.1$\,GB/s measured physical ceiling) via concurrent PCIe+CPU offload (\texttt{exp/pcie-cpu-hybrid}, streaming up to 6 DDR5 experts per layer into a $27.3$\,MiB GPU scratch arena alongside the CPU pool) could accelerate decode further. Bringing this up on Blackwell (\texttt{sm\_120}, CUDA 13) exposed three real concurrency constraints: (1)~two negative-priority streams serialize on \texttt{sm\_120} and deadlock when one spins on \texttt{moe\_merge} (requiring priority $0$ for \texttt{stream\_} and a 1-warp \texttt{moe\_wait\_kernel}); (2)~lazy CUDA module loading on the main thread acquires the global context lock and deadlocks against \texttt{fetch\_stream} (requiring \texttt{CUDA\_MODULE\_LOADING=EAGER}); and (3)~on a single-H2D-copy-engine GPU, overlapping \texttt{issue\_after(done\_ev)} promotions and CUDA Graphs stalls \texttt{fetch\_stream}'s copy queue.
+
+With all three resolved, the prototype offloaded \textbf{$152,269$ DDR5 experts ($306$\,GB, $12.7\%$)} to GPU cleanly and passed all 11/11 quality conversations. Yet the controlled A/B benchmark (Fig.~\ref{fig:pool_neg}(b)) showed net regressions everywhere: \texttt{conv} fell from $32.0$ to $29.8$\,tok/s ($-6.9\%$), \texttt{struct} from $79.0$ to $71.7$\,tok/s ($-9.2\%$), and \texttt{prose} from $47.1$ to $42.1$\,tok/s ($-10.6\%$). Telemetry pinpointed why: concurrent PCIe DMA reads contended on the shared DDR5 controller and lowered CPU pool bandwidth from \textbf{$64.9$ to $57.3$\,GB/s} ($-11.7\%$), erasing nearly all CPU time savings ($37.27 \rightarrow 36.88$\,s) while adding $+2.22$\,s of GPU sync wait; meanwhile, \texttt{CUDA\_MODULE\_LOADING=EAGER} and scratch consumed $4$ VRAM slots/layer ($65 \rightarrow 61$, $+6,114$ extra SSD reads) and forced disabling CUDA Graphs. Extending Fiddler's~\cite{kamahori2024fiddler} findings to shared-controller laptops, we cleanly discarded \texttt{exp/pcie-cpu-hybrid}.
+
+Finally, we tested two further hypotheses to map the laptop's true lossless hardware ceiling:
+\begin{itemize}
+    \item \textbf{Aggressive \texttt{ext\_} VRAM growth ($65 \rightarrow 67$ slots/layer):} Even though $371.2$\,MiB stayed free after capturing all 5 CUDA Graphs ($24$\,MiB), reclaiming that headroom forced \texttt{ext\_} to shrink mid-conversation ($67 \rightarrow 66 \rightarrow 65$) as KV grew over $7,538$ tokens in \texttt{struct}, evicting hot experts and lowering \texttt{struct} from $79.0$ to $74.5$\,tok/s ($68.8\%$ VRAM hit, $223$ dropped promotions).
+    \item \textbf{Speculative cross-layer NVMe prefetch inside CUDA Graphs:} Because the $4.2\%$ cold SSD misses still consume $45$--$56\%$ of decode wall time, we evaluated layer $l+1$'s router on layer $l$'s pre-MoE residual + shared FFN ($\sim 6\,\mu\text{s}$ on idle GPU, 100\% CUDA-Graph-captured). This predictor achieved \textbf{$80.8\%$ all-expert recall} and \textbf{$69.9$--$72.7\%$ cold-SSD recall} (up to $86\%$ on \texttt{L01}/\texttt{L18}). Yet wiring a second \texttt{O\_DIRECT} ring (\texttt{pref\_reads}) degraded net speed under both top-16 ($67.8\%$ precision, $+24,409$ unused reads) and top-8 zero-contention filtering ($76.7\%$ precision, $+11,419$ unused; \texttt{struct}: $81.9 \rightarrow 74.1$ and $67.6$\,tok/s). Telemetry revealed the physical mismatch: inter-layer lead time ($0.15$--$0.35$\,ms) is $4$--$8\times$ shorter than a cold NVMe read ($1.1$--$1.5$\,ms), so only $0.1\%$ ($42/37,500$) landed before layer $l+1$ began, while $+10\%$ speculative traffic and splitting the \texttt{io\_uring} batch hurt controller efficiency.
+\end{itemize}
+
+\subsection{Live Interactive Evaluation (\texttt{basalt serve}) and OS Memory}
+
+We also verified \texttt{edge-v0.4.0} with \texttt{v8-lossless-q256.basalt} in live browser sessions via \texttt{basalt serve} (reasoning enabled in Spanish, 64K INT8 context, dynamic vision, automatic RAM sizing, and native Linux 7.0 \texttt{io\_uring}). Auto-sizing reduced SSD spill to $9,947$ experts ($30.5$\,GiB on disk) and delivered:
+\begin{itemize}
+    \item \textbf{Short reasoning chat ($207$ tokens):} \textbf{$46.1$\,tok/s}, \textbf{$72.1\%$} VRAM hit rate, $26.2\%$ CPU DDR5, $\sim 1.7\%$ SSD, and $1.0$\,s TTFT.
+    \item \textbf{Long Python coding + explanation ($1,221$ tokens in $29.8$\,s):} \textbf{$41.8$\,tok/s} sustained with \textbf{peaks at $57$\,tok/s} as VRAM and the global DDR5 pool warm coding experts, \textbf{$0.55$\,s} TTFT ($31\%$ prompt cache reuse), and only $\sim 1.6\%$ SSD accesses.
+\end{itemize}
+
+At the OS level (Table~\ref{tab:mem}), both the 52-minute endurance run ($0$\,B swap growth) and full \texttt{O\_DIRECT} suites confirm zero page-cache thrashing.
+
+\begin{table}[t]
+\centering
+\caption{Linux Memory Telemetry (\texttt{/proc/meminfo}): 52-Min Endurance and Full \texttt{O\_DIRECT} Suite}
+\label{tab:mem}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Kernel Metric} & \textbf{52m Before} & \textbf{52m Peak} & \textbf{52m After} & \textbf{Suite Before $\rightarrow$ After} \\
+\midrule
+\texttt{MemAvailable} & 19.92\,GB & 3.67\,GB & 21.35\,GB & 21.39 $\rightarrow$ 21.74\,GB \\
+\texttt{Cached} (Page Cache) & 3.06\,GB & 4.97\,GB & 3.71\,GB & 3.24 $\rightarrow$ 3.42\,GB \\
+\texttt{SwapFree} & 9.51\,GB & 10.18\,GB & 11.96\,GB & 18.36 $\rightarrow$ 17.69\,GB \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+% ==============================================================================
+\section{Limitations and Future Work}
+\label{sec:discussion}
+
+Even with the lossless hierarchy tuned through \texttt{edge-v0.4.1}---where the true lossless ceiling is now tightly bounded by NVMe latency and shared DDR5 bandwidth---two physical limits and research avenues remain:
+\begin{enumerate}
+    \item \textbf{NVMe thermal and SLC dynamics:} Under multi-minute sustained reads, the Micron 2500 approaches $64\,^\circ\text{C}$ and throttles, while fresh sequential writes transiently benefit from internal SLC caching ($103.5$\,tok/s peak vs $81.6$\,tok/s steady state on \texttt{struct}). Minimizing SSD misses via adaptive caching and extended MTP therefore delivers a compound thermal benefit ($45.9$--$54.9\,^\circ\text{C}$).
+    \item \textbf{Activation-calibrated pruning on \texttt{v8}:} With CPU, GPU Decode, and Prefill ragged execution bit-verified and 4K-aligned at $q=256$, replacing static weight norms with activation-aware importance~\cite{sun2024wanda} (or asymmetric 2--3\,bit quantization on cold SSD experts alone) is the only path to eliminate $100\%$ of NVMe spill and enter the $80$--$150$\,tok/s regime without altering any CUDA kernels.
+\end{enumerate}
+
+% ==============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+We demonstrated that a 95B-parameter MXFP4 MoE model (Mistral 5 Nano) can run interactively on a 12\,GB VRAM / 32\,GB RAM laptop at 64K context with multimodal vision enabled and zero quality loss. Combining \texttt{O\_DIRECT} over \texttt{io\_uring} (\texttt{FIXED\_FILE}, \texttt{COOP\_TASKRUN}, \texttt{submit\_batch}, and per-blob CQE streaming), a global shared DDR5 LRU pool with live L1/L2 exclusivity, elastic VRAM slots (\texttt{ext\_}), adaptive 5-draft MTP speculation (\texttt{-{}-spec 6}), lazy vision, and exact $4096$\,B alignment (\texttt{-{}-quantum 256}) lifts throughput from $6.25$--$7.75$\,tok/s to \textbf{$35.8$--$43.9$\,tok/s on chat, $48.3$--$57.7$\,tok/s on prose, $81.6$--$103.5$\,tok/s on code/JSON (up to $16.4\times$), and $716$\,tok/s on 16K prefill}, while matching BF16 fidelity (median $\text{KLD}=0.000051$, $98.03$--$98.25\%$ Top-1) and sustaining $41.8$--$46.1$\,tok/s (peaks at $57$\,tok/s) in live interactive chat. Equally instructive are our four empirical boundaries: on a high-activity MoE ($97.91\%$ live neurons) spilling to NVMe over a shared DDR5 controller, neither uncalibrated static pruning, nor concurrent PCIe+CPU offloading, nor reclaiming the KV headroom buffer, nor speculative cross-layer NVMe prefetching outperforms a rigorously hardware-aligned lossless hierarchy.
+
+\balance
+
+% ==============================================================================
+\begin{thebibliography}{00}
+
+\bibitem{fedus2022switch}
+W. Fedus, B. Zoph, and N. Shazeer, ``Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity,'' \textit{Journal of Machine Learning Research (JMLR)}, vol. 23, no. 120, pp. 1--39, 2022.
+
+\bibitem{jiang2024mixtral}
+A. Q. Jiang \textit{et al.}, ``Mixtral of Experts,'' \textit{arXiv preprint arXiv:2401.04088}, 2024.
+
+\bibitem{gloeckle2024mtp}
+F. Gloeckle, B. Y. Idrissi, B. Rozi\`ere, D. Lopez-Paz, and G. Synnaeve, ``Better \& Faster Large Language Models via Multi-token Prediction,'' in \textit{Proc. 41st Int. Conf. Machine Learning (ICML)}, 2024.
+
+\bibitem{leviathan2023fast}
+Y. Leviathan, M. Kalman, and Y. Matias, ``Fast Inference from Transformers via Speculative Decoding,'' in \textit{Proc. 40th Int. Conf. Machine Learning (ICML)}, pp. 19274--19286, 2023.
+
+\bibitem{ocp2023mx}
+B. Darvish Rouhani \textit{et al.}, ``OCP Microscaling Formats (MX) Specification Version 1.0,'' Open Compute Project, 2023.
+
+\bibitem{basalt2026}
+J. Gulfo \textit{et al.}, ``Basalt: High-Performance Local Inference Engine for Blackwell GPUs and Hierarchical MoE Tiering,'' GitHub Repository \texttt{jesdga95/basalt}, commit \texttt{386cf02cf}, 2026.
+
+\bibitem{sun2024wanda}
+M. Sun, Z. Liu, A. Bair, and J. Z. Kolter, ``A Simple and Effective Pruning Approach for Large Language Models,'' in \textit{Proc. Int. Conf. Learning Representations (ICLR)}, 2024.
+
+\bibitem{eliseev2023fast}
+A. Eliseev and D. Mazur, ``Fast Inference of Mixture-of-Experts Language Models with Offloading,'' \textit{arXiv preprint arXiv:2312.17238}, 2023.
+
+\bibitem{xue2024moeinfinity}
+L. Xue \textit{et al.}, ``MoE-Infinity: Activation-Aware Expert Offloading for Efficient MoE Serving,'' \textit{arXiv preprint arXiv:2401.14361}, 2024.
+
+\bibitem{sheng2023flexgen}
+Y. Sheng \textit{et al.}, ``FlexGen: High-Throughput Generative Inference of Large Language Models with a Single GPU,'' in \textit{Proc. 40th Int. Conf. Machine Learning (ICML)}, pp. 31094--31116, 2023.
+
+\bibitem{kamahori2024fiddler}
+K. Kamahori, Y. Gu, K. Zhu, and B. Kasikci, ``Fiddler: CPU-GPU Orchestration for Fast Inference of Mixture-of-Experts Models,'' \textit{arXiv preprint arXiv:2402.07033}, 2024.
+
+\bibitem{axboe2019iouring}
+J. Axboe, ``Efficient IO with \texttt{io\_uring},'' Linux Kernel Documentation, 2019.
+
+\end{thebibliography}
+
+\end{document}

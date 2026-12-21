@@ -244,9 +244,9 @@ private:
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
-    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
+    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, int32_t* ids_out = nullptr);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
-    const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
+    const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, int32_t* ids_out = nullptr);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).

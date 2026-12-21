@@ -109,6 +109,10 @@ void ExpertTier::apply(const Pending& p) {
     if (direct_ram_cache_) {
         std::lock_guard<std::mutex> lk(ram_mu_);
         if (in < ram_dma_ref_.size() && ram_dma_ref_[in] > 0) --ram_dma_ref_[in];
+        if (p.out < 0 && p.layer == n_layers_ - 1 && s_.ram_tail_vram_only) {
+            // Copies-only tail (MTP) expert is now resident in VRAM: mark its DDR5 duplicate reclaimable first.
+            direct_stamp_[in] = 0;
+        }
         if (p.out >= 0) {   // the home that left takes the swap spare; the promoted expert's slot becomes the new spare
             const size_t out_idx = (size_t) p.layer * (size_t) n_expert_ + (size_t) p.out;
             const size_t sbase = ram_slot_off_[(size_t) p.layer];
@@ -622,10 +626,12 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     if (home && spare_[(size_t) layer] < 0) return -1;   // compact RAM has no swap spare; homes stay pinned
     if (direct_ram_cache_) {
         std::lock_guard<std::mutex> g(ram_mu_);
-        const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) e;
+        const size_t base = (size_t) layer * (size_t) n_expert_;
+        const size_t idx = base + (size_t) e;
         if (ram_idx_[idx] < 0) return -1;   // evicted from adaptive RAM before DMA claimed it
         src = ram_ptr(layer, e);
         ++ram_dma_ref_[idx];
+        if (o >= 0 && ram_idx_[base + (size_t) o] >= 0) direct_stamp_[base + (size_t) o] = ++direct_tick_;
     }
     if (o >= 0) res_[(size_t) layer * n_expert_ + o] = -1;
     owner_[(size_t) slot] = e;
@@ -938,6 +944,23 @@ void ExpertTier::release_fetch(cudaStream_t main) {
     if (fetch_done_ev_[bank])
         fetch_scratch_released_[bank] = cudaEventRecord(fetch_done_ev_[bank], main) == cudaSuccess;
     if (fetch_scratch_banks_ > 1) fetch_scratch_bank_ ^= 1;
+}
+
+bool ExpertTier::would_promote(int layer, int e) const {
+    if (s_.diag_tier_frozen || layer < 0 || layer >= n_layers_ || e < 0 || e >= n_expert_) return false;
+    if (claims_ >= claim_cap_ || free_events_.empty() || !cuda_pinned(layer)) return false;
+    if (res_[(size_t) layer * (size_t) n_expert_ + (size_t) e] >= 0) return false;
+    uint64_t best = ~0ull;
+    const uint64_t need = blob_bytes_at(layer, e);
+    const int32_t vs = oldest_slot(layer, /*homes_too=*/true, best, need);
+    if (vs < 0 || best == tick_) return false;
+    const int margin = direct_ram_cache_ ? std::min(s_.admit_margin, 1) : s_.admit_margin;
+    if (margin > 0 && !looks_.empty()) {
+        const int32_t vo = owner_[(size_t) vs];
+        const int lv = vo >= 0 ? looks_[(size_t) layer * (size_t) n_expert_ + (size_t) vo] : 0;
+        if ((int) looks_[(size_t) layer * (size_t) n_expert_ + (size_t) e] < lv + margin) return false;
+    }
+    return true;
 }
 
 void ExpertTier::promote(int layer, const Lookup& lk) {

@@ -164,7 +164,7 @@ void Session::draft_chain(int n, int64_t keys) {
         cudaEventRecord(fork_ev_, stream_);
         cudaStreamWaitEvent(side_, fork_ev_, 0);
         std::swap(stream_, side_);
-        moe_start(w, mt.moe, w.xr, 1, false);   // the experts on the card: no wait on the host's
+        moe_start(w, mt.moe, w.xr, 1, false, m_.experts()->draft_choices(j));   // the experts on the card: no wait on the host's
         std::swap(stream_, side_);
         cudaEventRecord(join_ev_, side_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
@@ -228,6 +228,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     }
     cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
     cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
+    m_.experts()->end_draft(n, stream_);
     ds_.pending = n;
     return {};
 }

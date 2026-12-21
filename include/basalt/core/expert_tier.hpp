@@ -334,6 +334,11 @@ public:
     /// a model whose windows read the places from tables of their own, which keep the experts where they were until
     /// the copies land, issues them behind the layer's experts in the next window and lands them (settle) after it.
     void issue_after(int layer, cudaEvent_t ev);
+    /// Immediately issues all queued copies for `layer` without waiting on a stream event.
+    void issue_layer(int layer) { issue(layer, 0); }
+    /// Lands only `layer`'s in-flight/queued copies without waiting on other layers.
+    void land_layer(int layer) { land(layer); }
+    uint64_t promoted_count() const { return promoted_; }
     static constexpr int kAllPieces = 1 << 20;
     /// Starts the bus copy of the pinned misses of `lk` beyond the CPU's half (core::policy::bus_count) into the VRAM tier; those
     /// experts get a device blob in `lk`, marked `fetched`, so the GPU computes them while the CPU does the rest. With a
@@ -350,6 +355,8 @@ public:
     /// Queues the pinned misses the CPU computed that missed before within kPromoteWindow tokens for a copy into the
     /// VRAM tier (side stream, off the token path, in pieces).
     void promote(int layer, const Lookup& lk);
+    /// True iff expert `e` of `layer` would currently pass promote()'s victim-margin and slot-availability gate.
+    bool would_promote(int layer, int e) const;
 
     /// The copies under way land: every expert is in its place. A prompt reads the places, so it comes first.
     void settle();

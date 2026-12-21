@@ -83,7 +83,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const Geometry& g = read.pack.geo;
     // the MTP block's experts are the pack's last layer: without the drafter nothing reads them (plan())
     const bool mtp = g.mtp_layers > 0 && req.spec >= 2;
-    const int drafts = mtp ? std::min({req.spec - 1, g.mtp_depth, kMaxDrafts}) : 0;
+    const int drafts = (mtp && g.mtp_depth > 0) ? std::min(req.spec - 1, kMaxDrafts) : 0;
     std::vector<ExpertLayer> experts = read.pack.experts;
     if (!mtp) experts.resize((size_t) g.n_moe);
     const KvFmt kv = ask.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;

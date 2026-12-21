@@ -386,8 +386,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                           (long long) (reads.planned_ram_bytes >> 20), (long long) (free_raw >> 20),
                           (long long) (planned_before >> 20));
     // the base arena (homes, or copies a long prompt borrows) leaves its reserve free; plan_ext() sizes what fills it
-    // beside a short prompt
-    reserve_ = reserve.beside_homes;
+    // beside a short prompt (or beside initial KV/state in copies-only mode when beside_copies is given)
+    reserve_ = (homes_.main == 0 && reserve.beside_copies > 0) ? reserve.beside_copies : reserve.beside_homes;
     if (s_.kv_floor_bytes > 0) {
         const uint64_t room = homes_.main > 0 ? floor_credit(homes_room(homes_.main)) : floor_credit(reserve.copies);
         if (s_.kv_floor_bytes > room)

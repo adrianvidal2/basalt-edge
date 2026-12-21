@@ -93,6 +93,10 @@ core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, 
     // attach() still needs the full sum for plan_ext(). On reclaim the session is already
     // backed, so a copies-only tier needs just the module allowance above its free floor.
     res.beside_homes = res.homes - kModuleRoom;
+    // Copies-only mode borrows base copies for prompts and shrinks ext_ on demand as KV cells grow, so ext_ only
+    // needs to leave fixed slot state + shared scratch + initial KV headroom free beside itself at attach().
+    const uint64_t fixed_and_batch = sizing.need > sizing.cells + kModuleRoom ? sizing.need - sizing.cells - kModuleRoom : 0;
+    res.beside_copies = fixed_and_batch + (64ull << 20);
     res.modules = kModuleRoom;
     return res;
 }

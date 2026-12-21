@@ -635,11 +635,14 @@ bool ExpertTier::plan_ext(std::string& err) {
     if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source) {
         ext_n_ = 0;
     } else {
-        const int64_t uniform_ext = core::policy::grow_slots(free_b, reserve_ + modules_, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
+        // In copies-only mode on v8 packs, ext_ shrinks automatically whenever KV cells or prompts need the room,
+        // so leaving 128 MiB of module/graph headroom (matching reclaim()) lets ext_ claim idle KV headroom safely.
+        const uint64_t mod_room = (homes_.main == 0 && any_per_expert()) ? std::min<uint64_t>(modules_, 128ull << 20) : modules_;
+        const int64_t uniform_ext = core::policy::grow_slots(free_b, reserve_ + mod_room, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
         const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
         const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
         ext_n_ = any_per_expert()
-            ? std::max(uniform_ext, fit_tiered_ext_slots(free_b, reserve_ + modules_, free_floor_, max_ext))
+            ? std::max(uniform_ext, fit_tiered_ext_slots(free_b, reserve_ + mod_room, free_floor_, max_ext))
             : uniform_ext;
     }
     if (!core::policy::holds_exact(exact_per_layer_, per_layer_, ext_n_)) {
@@ -647,7 +650,7 @@ bool ExpertTier::plan_ext(std::string& err) {
                                         s_.vram_reserve_mib);
         return false;
     }
-    grow_start();
+    grow_start(/*from_plan=*/true);
     if (!grow_finish()) { err = s_.name + ": failed to grow the VRAM expert tier"; return false; }
     return true;
 }
@@ -684,15 +687,29 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
         const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
         ext_n_ = any_per_expert() ? std::max(uniform_ext, fit_tiered_ext_slots(free_b, room, free_floor_, max_ext)) : uniform_ext;
     }
-    grow_start();
+    grow_start(/*from_plan=*/true);
     if (!grow_finish()) { err = s_.name + ": failed to grow the VRAM expert tier"; return false; }
     open_fetch_scratch(/*after_reclaim=*/token_ > 0);
     return true;
 }
 
-void ExpertTier::grow_start() {
+void ExpertTier::grow_start(bool from_plan) {
     if (ext_per_layer_ > 0 || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid() || !base_ready()) return;
-    const int64_t n = ext_n_;
+    int64_t n = ext_n_;
+    if (!from_plan && homes_.main == 0) {
+        // Elastic re-growth after shrink/lend: fit only as many ext_ slots as current free VRAM supports above
+        // free_floor_ + 64 MiB so large active KV contexts (16K-64K) never trigger an allocation failure or OOM.
+        uint64_t free_b = 0, total_b = 0;
+        std::string why;
+        if (core::device_memory(-1, free_b, total_b, why)) {
+            const uint64_t keep = 64ull << 20;
+            const int64_t fit = any_per_expert()
+                ? fit_tiered_ext_slots(free_b, keep, free_floor_, ext_n_)
+                : core::policy::grow_slots(free_b, keep, free_floor_, one_each_, per_layer_, n_expert_, per_layer_ + ext_n_);
+            n = std::min(ext_n_, std::max<int64_t>(0, fit));
+            if (n < 1) return;
+        }
+    }
     std::vector<int64_t> slot_bytes;
     std::vector<uint64_t> caps;
     bool any_tiered = false;

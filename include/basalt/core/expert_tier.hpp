@@ -225,6 +225,7 @@ public:
         /// the homes and the staging's room come from one reading of the free memory
         uint64_t per_off = 0;
         uint64_t beside_homes = 0; ///< beside homes and the copies next to them, where a short prompt's workspaces fit
+        uint64_t beside_copies = 0; ///< optional: beside copies-only base + ext_ (shrinks automatically when KV/prompts grow)
         uint64_t modules = 0;      ///< ... until a first token has loaded the kernel modules
         /// Of `copies` and `homes`, the caches of one whole-context conversation, which grow into that room: what a KV floor
         /// held before the tier stands for (0: the reserves are workspaces alone and the caches grow into the tier's slots).
@@ -250,7 +251,7 @@ public:
     void shrink();
     void grow();
     /// Splits `grow` into async open/enqueue and final stream sync so multi-card callers can overlap cards.
-    void grow_start();
+    void grow_start(bool from_plan = false);
     bool grow_finish();
     /// A long prompt streams every expert to the main card and needs the card for its chunks: the slots that are
     /// copies go back whole, and reclaim() opens the same number again (an error if the card cannot hold them any

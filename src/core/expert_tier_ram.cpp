@@ -293,10 +293,12 @@ bool ExpertTier::attach(std::string& err) {
         err = s_.name + ": failed to seed the VRAM expert tier";
         return false;
     }
+    promoted_ = 0;
+    if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     if (direct_ram_cache_) {
         std::lock_guard<std::mutex> lk(ram_mu_);
-        // Seed initial LRU stamps so duplicate VRAM copies (stamp 0) are reclaimed first, turning VRAM+DDR5
-        // into an exclusive cache, followed by lowest-ranked static DDR5 entries.
+        // Seed initial LRU stamps after base + ext_ VRAM slots are seeded so all duplicate VRAM copies (stamp 0)
+        // are reclaimed first, turning VRAM+DDR5 into an exclusive cache, followed by lowest-ranked static DDR5 entries.
         direct_tick_ = (uint64_t) n_expert_ + 1ull;
         for (int l = 0; l < n_layers_; ++l) {
             for (int r = 0; r < n_expert_; ++r) {
@@ -307,8 +309,6 @@ bool ExpertTier::attach(std::string& err) {
             }
         }
     }
-    promoted_ = 0;
-    if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
     return true;
 }
